@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB Video Class (14): capture cards and webcams -->
+    <usb-device class="14" />
+    <!-- Composite "misc" devices with UVC interfaces (most capture cards) -->
+    <usb-device class="239" subclass="2" protocol="1" />
+</resources>
