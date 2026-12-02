@@ -16,15 +16,17 @@ and play a Switch, Xbox or anything else on a huge flat or curved screen in VR.
 ## Controls
 | Control | Action |
 |---|---|
+| Grip (either hand) | Grab the screen and move it with your hand |
 | Right stick up/down | Push the screen away / pull it closer |
 | Right stick left/right | Make the screen smaller / bigger |
 | Left stick up/down | More / less curve (down to flat) |
 | A or X | Recenter the screen where you're looking (keeps tilt, so it works lying down) |
+| B or Y | Menu: shape presets, ambient glow, passthrough, 3D mode, sharpen, scanlines, favourites, info |
 
-Settings are remembered between sessions.
+Settings and three favourite screen setups are remembered between sessions.
 
-Background colours while there's no picture: **dark blue** = no capture card, **grey** = card found,
-waiting for video, **dark red** = card found but no usable video mode.
+**Ambient glow** spreads the picture's edge colours onto a soft layer behind the screen (like Hyperion/Ambilight).
+**3D mode** shows side-by-side or top-bottom 3D sources (e.g. emulators or PC games outputting SBS) with one half per eye.
 
 ## Install
 Pico: Settings → General → About, tap *Software Version* 7 times, then turn on **Unknown sources** in Developer.

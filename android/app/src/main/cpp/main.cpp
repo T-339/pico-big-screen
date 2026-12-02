@@ -1,6 +1,7 @@
 // Big Screen: shows a USB capture card on a huge flat or curved screen in VR.
 // OpenXR + OpenGL ES. The video is drawn into a swapchain that the runtime composites
 // as a quad (flat) or cylinder (curved) layer, which gives the sharpest, lowest-latency result.
+// Extra layers: optional passthrough (bottom), ambient glow behind the screen, and a menu panel.
 
 #include <android/log.h>
 #include <android_native_app_glue.h>
@@ -20,10 +21,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
-
-#include <mutex>
 
 #include "font.h"
 #include "uvc_source.h"
@@ -63,9 +63,9 @@ Java_com_t339_bigscreen_MainActivity_nativeUsbClosed(JNIEnv*, jclass) {
     uvcsrc::close();
 }
 
-// ---------------------------------------------------------------- small maths
-
 namespace {
+
+// ---------------------------------------------------------------- small maths
 
 const float kPi = 3.14159265358979f;
 
@@ -75,48 +75,97 @@ XrQuaternionf quatMul(const XrQuaternionf& a, const XrQuaternionf& b) {
             a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
             a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
 }
-
+XrQuaternionf quatConj(const XrQuaternionf& q) { return {-q.x, -q.y, -q.z, q.w}; }
 XrQuaternionf quatAxisAngle(float x, float y, float z, float angle) {
     float s = std::sin(angle * 0.5f);
     return {x * s, y * s, z * s, std::cos(angle * 0.5f)};
 }
-
 XrVector3f quatRotate(const XrQuaternionf& q, const XrVector3f& v) {
-    // v' = q * v * q^-1
     XrVector3f u{q.x, q.y, q.z};
     float s = q.w;
     float dotUV = u.x * v.x + u.y * v.y + u.z * v.z;
     float dotUU = u.x * u.x + u.y * u.y + u.z * u.z;
-    XrVector3f cross{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
-    return {2.0f * dotUV * u.x + (s * s - dotUU) * v.x + 2.0f * s * cross.x,
-            2.0f * dotUV * u.y + (s * s - dotUU) * v.y + 2.0f * s * cross.y,
-            2.0f * dotUV * u.z + (s * s - dotUU) * v.z + 2.0f * s * cross.z};
+    XrVector3f c{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+    return {2.0f * dotUV * u.x + (s * s - dotUU) * v.x + 2.0f * s * c.x,
+            2.0f * dotUV * u.y + (s * s - dotUU) * v.y + 2.0f * s * c.y,
+            2.0f * dotUV * u.z + (s * s - dotUU) * v.z + 2.0f * s * c.z};
 }
-
+XrVector3f add(const XrVector3f& a, const XrVector3f& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+XrVector3f sub(const XrVector3f& a, const XrVector3f& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+// a * b (apply b in a's frame)
+XrPosef poseMul(const XrPosef& a, const XrPosef& b) {
+    return {quatMul(a.orientation, b.orientation), add(a.position, quatRotate(a.orientation, b.position))};
+}
+XrPosef poseInv(const XrPosef& p) {
+    XrQuaternionf ci = quatConj(p.orientation);
+    XrVector3f t = quatRotate(ci, p.position);
+    return {ci, {-t.x, -t.y, -t.z}};
+}
 float clampf(float v, float lo, float hi) { return std::max(lo, std::min(hi, v)); }
+
+// Keeps yaw and pitch of an orientation, drops roll (screens stay level).
+XrQuaternionf levelled(const XrQuaternionf& q) {
+    XrVector3f fwd = quatRotate(q, {0, 0, -1});
+    float yaw = std::atan2(-fwd.x, -fwd.z);
+    float pitch = std::asin(clampf(fwd.y, -1.f, 1.f));
+    return quatMul(quatAxisAngle(0, 1, 0, yaw), quatAxisAngle(1, 0, 0, pitch));
+}
 
 // ---------------------------------------------------------------- settings
 
+struct ScreenShape {
+    float distance = 3.0f;  // metres from your head to the middle of the screen
+    float width = 4.0f;     // metres, measured along the screen surface
+    float curve = 0.5f;     // 0 = flat, 1 = curved round your head
+};
+
 struct Settings {
-    float distance = 3.0f;   // metres from your head to the middle of the screen
-    float width = 4.0f;      // metres, measured along the screen surface
-    float curve = 0.5f;      // 0 = flat, 1 = curved round your head
+    ScreenShape shape;
+    int glow = 2;          // 0 off, 1 low, 2 medium, 3 high
+    int passthrough = 0;   // 0 off, 1 on
+    int mode3d = 0;        // 0 2D, 1 side-by-side, 2 top-bottom
+    int swapEyes = 0;
+    int sharpen = 0;       // 0 off, 1 low, 2 high
+    int scanlines = 0;     // 0 off, 1 on
+    ScreenShape favourites[3];
+    bool favSet[3] = {false, false, false};
 };
 
 std::string g_settingsPath;
 
-void loadSettings(Settings& s) {
-    FILE* f = fopen(g_settingsPath.c_str(), "r");
-    if (!f) return;
-    Settings t;
-    if (fscanf(f, "%f %f %f", &t.distance, &t.width, &t.curve) == 3) s = t;
-    fclose(f);
-}
-
 void saveSettings(const Settings& s) {
     FILE* f = fopen(g_settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "%f %f %f\n", s.distance, s.width, s.curve);
+    fprintf(f, "v2\n%f %f %f\n%d %d %d %d %d %d\n", s.shape.distance, s.shape.width, s.shape.curve, s.glow,
+            s.passthrough, s.mode3d, s.swapEyes, s.sharpen, s.scanlines);
+    for (int i = 0; i < 3; i++)
+        fprintf(f, "%d %f %f %f\n", s.favSet[i] ? 1 : 0, s.favourites[i].distance, s.favourites[i].width,
+                s.favourites[i].curve);
+    fclose(f);
+}
+
+void loadSettings(Settings& s) {
+    FILE* f = fopen(g_settingsPath.c_str(), "r");
+    if (!f) return;
+    char ver[8] = {0};
+    Settings t;
+    if (fscanf(f, "%7s", ver) == 1 && strcmp(ver, "v2") == 0) {
+        if (fscanf(f, "%f %f %f", &t.shape.distance, &t.shape.width, &t.shape.curve) == 3 &&
+            fscanf(f, "%d %d %d %d %d %d", &t.glow, &t.passthrough, &t.mode3d, &t.swapEyes, &t.sharpen,
+                   &t.scanlines) == 6) {
+            for (int i = 0; i < 3; i++) {
+                int set = 0;
+                if (fscanf(f, "%d %f %f %f", &set, &t.favourites[i].distance, &t.favourites[i].width,
+                           &t.favourites[i].curve) == 4)
+                    t.favSet[i] = set != 0;
+            }
+            s = t;
+        }
+    } else {
+        // v1 file: just "distance width curve"
+        rewind(f);
+        if (fscanf(f, "%f %f %f", &t.shape.distance, &t.shape.width, &t.shape.curve) == 3) s.shape = t.shape;
+    }
     fclose(f);
 }
 
@@ -128,8 +177,8 @@ void main() {
     gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 })";
 
-// The YUY2 frame is uploaded as an RGBA8 texture half the video width:
-// each texel holds Y0 U Y1 V for two neighbouring pixels.
+// YUY2 frames are uploaded as RGBA8 at half width (Y0 U Y1 V per texel).
+// MJPEG frames arrive decoded as three 8-bit planes (Y, U, V).
 const char* kFS = R"(#version 300 es
 precision highp float;
 precision highp int;
@@ -137,47 +186,57 @@ uniform highp sampler2D uTex;
 uniform highp sampler2D uY;
 uniform highp sampler2D uU;
 uniform highp sampler2D uV;
-uniform int uPlanar;      // 1 = decoded MJPEG: Y, U, V planes, full-range BT.601
-uniform ivec2 uChroma;    // chroma plane size
+uniform highp sampler2D uOverlay;
+uniform int uPlanar;      // 1 = decoded MJPEG planes (full-range BT.601)
+uniform ivec2 uChroma;
 uniform ivec2 uVideo;
 uniform ivec2 uTarget;
-uniform int uMode;        // 0 = video, 1 = solid colour, 2 = status text image
-uniform highp sampler2D uOverlay;
-uniform vec3 uColor;
+uniform int uMode;        // 0 = video, 2 = status text image
 uniform int uLinearize;   // swapchain is sRGB: output linear values
+uniform float uSharpen;   // 0 = off
+uniform float uScanlines; // 0 = off, else strength
 out vec4 outColor;
 
 vec3 toLinear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
 }
 
+vec3 videoRGB(int vx, int vy) {
+    vx = clamp(vx, 0, uVideo.x - 1);
+    vy = clamp(vy, 0, uVideo.y - 1);
+    if (uPlanar == 1) {
+        float y = texelFetch(uY, ivec2(vx, vy), 0).r;
+        ivec2 c = ivec2(vx * uChroma.x / uVideo.x, vy * uChroma.y / uVideo.y);
+        float u = texelFetch(uU, c, 0).r - 0.5;
+        float v = texelFetch(uV, c, 0).r - 0.5;
+        return vec3(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
+    }
+    vec4 t = texelFetch(uTex, ivec2(vx >> 1, vy), 0);
+    float y = ((vx & 1) == 0) ? t.r : t.b;
+    float u = (t.g - 0.5) * (255.0 / 224.0);
+    float v = (t.a - 0.5) * (255.0 / 224.0);
+    y = (y - 16.0 / 255.0) * (255.0 / 219.0);   // HDMI video: BT.709, limited range
+    return vec3(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u);
+}
+
 void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
     vec3 rgb;
-    if (uMode == 1) {
-        rgb = uColor;
-    } else if (uMode == 2) {
-        ivec2 p = ivec2(gl_FragCoord.xy);
+    if (uMode == 2) {
         rgb = texelFetch(uOverlay, ivec2(p.x, uTarget.y - 1 - p.y), 0).rgb;
     } else {
-        ivec2 p = ivec2(gl_FragCoord.xy);
         int vx = p.x * uVideo.x / uTarget.x;
         int vy = (uTarget.y - 1 - p.y) * uVideo.y / uTarget.y;   // video rows go top-down
-        if (uPlanar == 1) {
-            float y = texelFetch(uY, ivec2(vx, vy), 0).r;
-            ivec2 c = ivec2(vx * uChroma.x / uVideo.x, vy * uChroma.y / uVideo.y);
-            float u = texelFetch(uU, c, 0).r - 0.5;
-            float v = texelFetch(uV, c, 0).r - 0.5;
-            rgb = vec3(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
-        } else {
-            vec4 t = texelFetch(uTex, ivec2(vx >> 1, vy), 0);
-            float y = ((vx & 1) == 0) ? t.r : t.b;
-            float u = t.g - 0.5;
-            float v = t.a - 0.5;
-            // HDMI video: BT.709, limited range
-            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-            u *= 255.0 / 224.0;
-            v *= 255.0 / 224.0;
-            rgb = vec3(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u);
+        rgb = videoRGB(vx, vy);
+        if (uSharpen > 0.0) {
+            vec3 n = videoRGB(vx, vy - 1) + videoRGB(vx, vy + 1) + videoRGB(vx - 1, vy) + videoRGB(vx + 1, vy);
+            rgb += uSharpen * (4.0 * rgb - n);
+        }
+        if (uScanlines > 0.0) {
+            // ~240-line retro scanlines
+            float line = float(vy) * 240.0 / float(uVideo.y);
+            float w = 0.5 - 0.5 * cos(line * 6.2831853);
+            rgb *= 1.0 - uScanlines * w;
         }
         rgb = clamp(rgb, 0.0, 1.0);
     }
@@ -200,9 +259,28 @@ GLuint compile(GLenum type, const char* src) {
 
 // ---------------------------------------------------------------- app state
 
+struct Swapchain {
+    XrSwapchain handle = XR_NULL_HANDLE;
+    int w = 0, h = 0;
+    std::vector<XrSwapchainImageOpenGLESKHR> images;
+    bool hasImage = false;
+};
+
+struct Hand {
+    XrAction grab = XR_NULL_HANDLE;
+    XrAction pose = XR_NULL_HANDLE;
+    XrSpace space = XR_NULL_HANDLE;
+    bool grabbing = false;
+    XrPosef grabOffset{{0, 0, 0, 1}, {0, 0, 0}};
+};
+
+enum MenuItem {
+    M_SHAPE, M_GLOW, M_PASSTHROUGH, M_3D, M_SWAP, M_SHARPEN, M_SCANLINES,
+    M_LOAD1, M_LOAD2, M_LOAD3, M_SAVE1, M_SAVE2, M_SAVE3, M_INFO, M_CLOSE, M_COUNT
+};
+
 struct App {
     android_app* android = nullptr;
-    bool resumed = false;
 
     // EGL
     EGLDisplay display = EGL_NO_DISPLAY;
@@ -218,38 +296,61 @@ struct App {
     bool running = false;
     XrSpace localSpace = XR_NULL_HANDLE;
     XrSpace viewSpace = XR_NULL_HANDLE;
-    bool hasCylinder = false;
-    bool hasPicoControllers = false;
-
-    XrSwapchain swapchain = XR_NULL_HANDLE;
-    int64_t swapFormat = 0;
-    int swapW = 1920, swapH = 1080;
-    std::vector<XrSwapchainImageOpenGLESKHR> swapImages;
-    bool swapHasImage = false;
-
-    XrActionSet actionSet = XR_NULL_HANDLE;
-    XrAction rightStick = XR_NULL_HANDLE;
-    XrAction leftStick = XR_NULL_HANDLE;
-    XrAction recenter = XR_NULL_HANDLE;
-    XrAction info = XR_NULL_HANDLE;
-    bool hasRefreshExt = false;
+    bool hasCylinder = false, hasPicoControllers = false, hasRefreshExt = false, hasPassthroughExt = false;
     float refreshRate = 0;
-    std::string refreshRates;
-    XrPath rightHand = XR_NULL_PATH, leftHand = XR_NULL_PATH;
+    std::string refreshRates, bindingInfo;
+    int64_t swapFormat = 0;
+
+    Swapchain screen, glowSc, menuSc;
+
+    // Passthrough (XR_FB_passthrough)
+    XrPassthroughFB passthrough = XR_NULL_HANDLE;
+    XrPassthroughLayerFB passthroughLayer = XR_NULL_HANDLE;
+    bool passthroughOk = false, passthroughRunning = false;
+    PFN_xrPassthroughStartFB ptStart = nullptr;
+    PFN_xrPassthroughPauseFB ptPause = nullptr;
+    PFN_xrPassthroughLayerResumeFB ptLayerResume = nullptr;
+    PFN_xrPassthroughLayerPauseFB ptLayerPause = nullptr;
+
+    // Controls
+    XrActionSet actionSet = XR_NULL_HANDLE;
+    XrAction rightStick = XR_NULL_HANDLE, leftStick = XR_NULL_HANDLE;
+    XrAction buttonA = XR_NULL_HANDLE;   // A / X: recenter, or select in the menu
+    XrAction buttonB = XR_NULL_HANDLE;   // B / Y: open / close the menu
+    Hand hands[2];                       // 0 left, 1 right
+    bool aWasDown = false, bWasDown = false;
+    float menuRepeat = 0;
+    int menuStickDir = 0;
 
     // GL
-    GLuint program = 0, fbo = 0, videoTex = 0, vao = 0;
-    int texW = 0, texH = 0;
-    int videoW = 1920, videoH = 1080;
-    uvcsrc::Frame frame;
-    bool haveVideo = false, planar = false;
+    GLuint program = 0, fbo = 0, videoTex = 0, vao = 0, overlayTex = 0;
     GLuint planeTex[3] = {0, 0, 0};
+    int texW = 0, texH = 0;
     int planeW = 0, planeH = 0, chromaW = 0, chromaH = 0;
+    int videoW = 1920, videoH = 1080;
+    bool haveVideo = false, planar = false;
+    uvcsrc::Frame frame;
     uint64_t frameSeq = 0;
     int drawnStatus = -1;
-    GLuint overlayTex = 0;
-    std::vector<uint8_t> overlay;
     std::string drawnText;
+    std::vector<uint8_t> overlay;
+    bool screenDirty = true;   // settings that change the screen image (sharpen, scanlines)
+
+    // Glow: average colours of the picture (sRGB 0..1), updated from frames
+    static const int kAvgW = 32, kAvgH = 18;
+    float avg[kAvgH][kAvgW][3] = {};
+    bool avgValid = false, glowFresh = false;
+    int glowCounter = 0;
+    std::vector<uint8_t> glowPixels;
+
+    // Menu
+    bool menuOpen = false;
+    int menuSel = 0;
+    XrPosef menuPose{{0, 0, 0, 1}, {0, 0, -1}};
+    bool menuDirty = true;
+    bool showInfo = false;
+    std::string toast;
+    float toastTime = 0;
 
     // Screen placement
     Settings settings;
@@ -257,17 +358,30 @@ struct App {
     XrPosef anchor{{0, 0, 0, 1}, {0, 0, 0}};
     bool settingsDirty = false;
     float idleTime = 0;
-    bool recenterWasDown = false;
-    bool infoWasDown = false;
-    bool showInfo = false;
-    // measured rates for the info screen
+
+    // Stats
     float statTimer = 0;
     uint64_t statCardFrames = 0;
     int statUploads = 0, statDisplayFrames = 0;
     float cardFps = 0, uploadFps = 0, displayFps = 0;
 };
 
-// ---------------------------------------------------------------- EGL
+const char* kGlowNames[] = {"Off", "Low", "Medium", "High"};
+const float kGlowStrength[] = {0.0f, 0.35f, 0.6f, 0.9f};
+const char* k3dNames[] = {"2D", "Side-by-side 3D", "Top-bottom 3D"};
+const char* kSharpenNames[] = {"Off", "Low", "High"};
+const float kSharpenAmount[] = {0.0f, 0.12f, 0.3f};
+
+struct Preset { const char* name; ScreenShape shape; };
+const Preset kPresets[] = {
+    {"Flat TV", {2.5f, 2.6f, 0.0f}},
+    {"Gentle curve", {3.0f, 4.0f, 0.45f}},
+    {"Wraparound", {2.2f, 6.5f, 1.0f}},
+    {"IMAX", {9.0f, 22.0f, 0.6f}},
+};
+const int kPresetCount = 4;
+
+// ---------------------------------------------------------------- EGL / GL
 
 bool initEgl(App& a) {
     a.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -297,11 +411,133 @@ void initGl(App& a) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
+// ---------------------------------------------------------------- text rendering (CPU)
+
+// Draws wrapped text into an RGBA (sRGB) buffer, top-down. Rows listed in `highlightRow` get a bar.
+void drawText(std::vector<uint8_t>& buf, int W, int H, const std::string& text, const uint8_t bg[3], int scale,
+              int margin, int highlightRow = -1) {
+    buf.resize((size_t)W * H * 4);
+    for (size_t i = 0; i < buf.size(); i += 4) {
+        buf[i] = bg[0]; buf[i + 1] = bg[1]; buf[i + 2] = bg[2]; buf[i + 3] = 255;
+    }
+    const int cw = kGlyphW * scale, ch = kGlyphH * scale;
+    const int cols = std::max(1, (W - 2 * margin) / cw);
+    if (highlightRow >= 0) {
+        int y0 = margin + highlightRow * ch;
+        for (int y = y0; y < std::min(H, y0 + ch); y++)
+            for (int x = margin / 2; x < W - margin / 2; x++) {
+                size_t o = ((size_t)y * W + x) * 4;
+                buf[o] = 40; buf[o + 1] = 90; buf[o + 2] = 170;
+            }
+    }
+    int col = 0, row = 0;
+    for (char c : text) {
+        if (c == '\n') { col = 0; row++; continue; }
+        if (col >= cols) { col = 0; row++; }
+        int y0 = margin + row * ch, x0 = margin + col * cw;
+        if (y0 + ch > H) break;
+        if (c > 32 && c < 127) {
+            const uint16_t* g = kFont[c - 32];
+            for (int gy = 0; gy < kGlyphH; gy++)
+                for (int gx = 0; gx < kGlyphW; gx++) {
+                    if (!((g[gy] >> (15 - gx)) & 1)) continue;
+                    for (int sy = 0; sy < scale; sy++)
+                        for (int sx = 0; sx < scale; sx++) {
+                            size_t o = ((size_t)(y0 + gy * scale + sy) * W + (x0 + gx * scale + sx)) * 4;
+                            buf[o] = buf[o + 1] = buf[o + 2] = 235;
+                        }
+                }
+        }
+        col++;
+    }
+}
+
+int countRows(const std::string& text, int cols) {
+    int rows = 1, col = 0;
+    for (char c : text) {
+        if (c == '\n') { rows++; col = 0; continue; }
+        if (col >= cols) { rows++; col = 0; }
+        col++;
+    }
+    return rows;
+}
+
 // ---------------------------------------------------------------- OpenXR setup
 
 bool hasExt(const std::vector<XrExtensionProperties>& exts, const char* name) {
     for (auto& e : exts) if (strcmp(e.extensionName, name) == 0) return true;
     return false;
+}
+
+bool makeSwapchain(App& a, Swapchain& sc, int w, int h) {
+    XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    ci.format = a.swapFormat;
+    ci.sampleCount = 1;
+    ci.width = w;
+    ci.height = h;
+    ci.faceCount = 1;
+    ci.arraySize = 1;
+    ci.mipCount = 1;
+    XrResult r = xrCreateSwapchain(a.session, &ci, &sc.handle);
+    if (XR_FAILED(r)) { LOGE("xrCreateSwapchain %dx%d failed %d", w, h, (int)r); return false; }
+    sc.w = w;
+    sc.h = h;
+    uint32_t n = 0;
+    xrEnumerateSwapchainImages(sc.handle, 0, &n, nullptr);
+    sc.images.assign(n, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+    xrEnumerateSwapchainImages(sc.handle, n, &n, (XrSwapchainImageBaseHeader*)sc.images.data());
+    return true;
+}
+
+// Uploads an sRGB RGBA buffer (top-down rows) straight into the next swapchain image.
+void uploadToSwapchain(Swapchain& sc, const std::vector<uint8_t>& rgba) {
+    uint32_t idx = 0;
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (XR_FAILED(xrAcquireSwapchainImage(sc.handle, &ai, &idx))) return;
+    XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    wi.timeout = XR_INFINITE_DURATION;
+    xrWaitSwapchainImage(sc.handle, &wi);
+    glBindTexture(GL_TEXTURE_2D, sc.images[idx].image);
+    // GL images are bottom-up: upload rows in reverse.
+    for (int y = 0; y < sc.h; y++)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, sc.h - 1 - y, sc.w, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                        rgba.data() + (size_t)y * sc.w * 4);
+    XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    xrReleaseSwapchainImage(sc.handle, &ri);
+    sc.hasImage = true;
+}
+
+void initPassthrough(App& a) {
+    if (!a.hasPassthroughExt) return;
+    PFN_xrCreatePassthroughFB create = nullptr;
+    PFN_xrCreatePassthroughLayerFB createLayer = nullptr;
+    xrGetInstanceProcAddr(a.instance, "xrCreatePassthroughFB", (PFN_xrVoidFunction*)&create);
+    xrGetInstanceProcAddr(a.instance, "xrCreatePassthroughLayerFB", (PFN_xrVoidFunction*)&createLayer);
+    xrGetInstanceProcAddr(a.instance, "xrPassthroughStartFB", (PFN_xrVoidFunction*)&a.ptStart);
+    xrGetInstanceProcAddr(a.instance, "xrPassthroughPauseFB", (PFN_xrVoidFunction*)&a.ptPause);
+    xrGetInstanceProcAddr(a.instance, "xrPassthroughLayerResumeFB", (PFN_xrVoidFunction*)&a.ptLayerResume);
+    xrGetInstanceProcAddr(a.instance, "xrPassthroughLayerPauseFB", (PFN_xrVoidFunction*)&a.ptLayerPause);
+    if (!create || !createLayer || !a.ptStart || !a.ptPause || !a.ptLayerResume || !a.ptLayerPause) return;
+    XrPassthroughCreateInfoFB pci{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+    if (XR_FAILED(create(a.session, &pci, &a.passthrough))) return;
+    XrPassthroughLayerCreateInfoFB lci{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+    lci.passthrough = a.passthrough;
+    lci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+    if (XR_FAILED(createLayer(a.session, &lci, &a.passthroughLayer))) return;
+    a.passthroughOk = true;
+}
+
+void setPassthrough(App& a, bool on) {
+    if (!a.passthroughOk || on == a.passthroughRunning) return;
+    if (on) {
+        a.ptStart(a.passthrough);
+        a.ptLayerResume(a.passthroughLayer);
+    } else {
+        a.ptLayerPause(a.passthroughLayer);
+        a.ptPause(a.passthrough);
+    }
+    a.passthroughRunning = on;
 }
 
 bool initXr(App& a) {
@@ -322,12 +558,14 @@ bool initXr(App& a) {
 
     std::vector<const char*> enable = {XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME,
                                        XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
-    a.hasCylinder = hasExt(exts, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
-    if (a.hasCylinder) enable.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
-    a.hasPicoControllers = hasExt(exts, "XR_BD_controller_interaction");
-    a.hasRefreshExt = hasExt(exts, "XR_FB_display_refresh_rate");
-    if (a.hasRefreshExt) enable.push_back("XR_FB_display_refresh_rate");
-    if (a.hasPicoControllers) enable.push_back("XR_BD_controller_interaction");
+    auto opt = [&](bool& flag, const char* name) {
+        flag = hasExt(exts, name);
+        if (flag) enable.push_back(name);
+    };
+    opt(a.hasCylinder, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+    opt(a.hasPicoControllers, "XR_BD_controller_interaction");
+    opt(a.hasRefreshExt, "XR_FB_display_refresh_rate");
+    opt(a.hasPassthroughExt, XR_FB_PASSTHROUGH_EXTENSION_NAME);
 
     XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
     android.applicationVM = a.android->activity->vm;
@@ -336,7 +574,7 @@ bool initXr(App& a) {
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     ci.next = &android;
     strcpy(ci.applicationInfo.applicationName, "Big Screen");
-    ci.applicationInfo.applicationVersion = 1;
+    ci.applicationInfo.applicationVersion = 2;
     strcpy(ci.applicationInfo.engineName, "none");
     ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 34);
     ci.enabledExtensionCount = (uint32_t)enable.size();
@@ -374,44 +612,28 @@ bool initXr(App& a) {
     rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     XR_CHECK(xrCreateReferenceSpace(a.session, &rs, &a.viewSpace));
 
-    // Swapchain: prefer sRGB so colours are handled correctly by the compositor.
+    // Swapchains: prefer sRGB so colours are handled correctly by the compositor.
     uint32_t fc = 0;
     xrEnumerateSwapchainFormats(a.session, 0, &fc, nullptr);
     std::vector<int64_t> formats(fc);
     xrEnumerateSwapchainFormats(a.session, fc, &fc, formats.data());
     a.swapFormat = GL_RGBA8;
     for (int64_t f : formats) if (f == GL_SRGB8_ALPHA8) a.swapFormat = GL_SRGB8_ALPHA8;
-
-    XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    sc.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-    sc.format = a.swapFormat;
-    sc.sampleCount = 1;
-    sc.width = a.swapW;
-    sc.height = a.swapH;
-    sc.faceCount = 1;
-    sc.arraySize = 1;
-    sc.mipCount = 1;
-    r = xrCreateSwapchain(a.session, &sc, &a.swapchain);
-    if (XR_FAILED(r)) { LOGE("xrCreateSwapchain failed %d", (int)r); return false; }
-    uint32_t ic = 0;
-    xrEnumerateSwapchainImages(a.swapchain, 0, &ic, nullptr);
-    a.swapImages.assign(ic, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-    xrEnumerateSwapchainImages(a.swapchain, ic, &ic, (XrSwapchainImageBaseHeader*)a.swapImages.data());
+    if (!makeSwapchain(a, a.screen, 1920, 1080)) return false;
+    makeSwapchain(a, a.glowSc, 96, 54);
+    makeSwapchain(a, a.menuSc, 1024, 704);
 
     glGenTextures(1, &a.overlayTex);
     glBindTexture(GL_TEXTURE_2D, a.overlayTex);
-    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, a.swapW, a.swapH);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, a.screen.w, a.screen.h);
 
     // Controls
-    xrStringToPath(a.instance, "/user/hand/right", &a.rightHand);
-    xrStringToPath(a.instance, "/user/hand/left", &a.leftHand);
     XrActionSetCreateInfo asci{XR_TYPE_ACTION_SET_CREATE_INFO};
     strcpy(asci.actionSetName, "screen");
     strcpy(asci.localizedActionSetName, "Screen");
     XR_CHECK(xrCreateActionSet(a.instance, &asci, &a.actionSet));
 
+    auto path = [&](const char* s) { XrPath p = XR_NULL_PATH; xrStringToPath(a.instance, s, &p); return p; };
     auto makeAction = [&](XrAction& out, const char* name, XrActionType type) {
         XrActionCreateInfo aci{XR_TYPE_ACTION_CREATE_INFO};
         aci.actionType = type;
@@ -421,30 +643,47 @@ bool initXr(App& a) {
     };
     makeAction(a.rightStick, "right_stick", XR_ACTION_TYPE_VECTOR2F_INPUT);
     makeAction(a.leftStick, "left_stick", XR_ACTION_TYPE_VECTOR2F_INPUT);
-    makeAction(a.recenter, "recenter", XR_ACTION_TYPE_BOOLEAN_INPUT);
-    makeAction(a.info, "info", XR_ACTION_TYPE_BOOLEAN_INPUT);
+    makeAction(a.buttonA, "button_a", XR_ACTION_TYPE_BOOLEAN_INPUT);
+    makeAction(a.buttonB, "button_b", XR_ACTION_TYPE_BOOLEAN_INPUT);
+    makeAction(a.hands[0].grab, "grab_left", XR_ACTION_TYPE_FLOAT_INPUT);
+    makeAction(a.hands[1].grab, "grab_right", XR_ACTION_TYPE_FLOAT_INPUT);
+    makeAction(a.hands[0].pose, "pose_left", XR_ACTION_TYPE_POSE_INPUT);
+    makeAction(a.hands[1].pose, "pose_right", XR_ACTION_TYPE_POSE_INPUT);
 
-    auto path = [&](const char* s) { XrPath p; xrStringToPath(a.instance, s, &p); return p; };
-    auto suggest = [&](const char* profile, std::vector<XrActionSuggestedBinding> b) {
+    auto suggest = [&](const char* profile, const char* label, std::vector<XrActionSuggestedBinding> b) {
         XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
         sb.interactionProfile = path(profile);
         sb.suggestedBindings = b.data();
         sb.countSuggestedBindings = (uint32_t)b.size();
         XrResult res = xrSuggestInteractionProfileBindings(a.instance, &sb);
-        LOGI("bindings for %s: %d", profile, (int)res);
+        a.bindingInfo += std::string(label) + (XR_SUCCEEDED(res) ? "=ok " : "=fail(" + std::to_string(res) + ") ");
     };
     std::vector<XrActionSuggestedBinding> full = {
         {a.rightStick, path("/user/hand/right/input/thumbstick")},
         {a.leftStick, path("/user/hand/left/input/thumbstick")},
-        {a.recenter, path("/user/hand/right/input/a/click")},
-        {a.recenter, path("/user/hand/left/input/x/click")},
-        {a.info, path("/user/hand/right/input/b/click")},
-        {a.info, path("/user/hand/left/input/y/click")},
+        {a.buttonA, path("/user/hand/right/input/a/click")},
+        {a.buttonA, path("/user/hand/left/input/x/click")},
+        {a.buttonB, path("/user/hand/right/input/b/click")},
+        {a.buttonB, path("/user/hand/left/input/y/click")},
+        {a.hands[0].grab, path("/user/hand/left/input/squeeze/value")},
+        {a.hands[1].grab, path("/user/hand/right/input/squeeze/value")},
+        {a.hands[0].pose, path("/user/hand/left/input/aim/pose")},
+        {a.hands[1].pose, path("/user/hand/right/input/aim/pose")},
     };
-    if (a.hasPicoControllers) suggest("/interaction_profiles/bytedance/pico_neo3_controller", full);
-    suggest("/interaction_profiles/oculus/touch_controller", full);
-    suggest("/interaction_profiles/khr/simple_controller",
-            {{a.recenter, path("/user/hand/right/input/select/click")}});
+    if (a.hasPicoControllers) suggest("/interaction_profiles/bytedance/pico_neo3_controller", "neo3", full);
+    suggest("/interaction_profiles/oculus/touch_controller", "touch", full);
+    suggest("/interaction_profiles/khr/simple_controller", "simple",
+            {{a.buttonA, path("/user/hand/right/input/select/click")},
+             {a.buttonB, path("/user/hand/left/input/menu/click")},
+             {a.hands[0].pose, path("/user/hand/left/input/aim/pose")},
+             {a.hands[1].pose, path("/user/hand/right/input/aim/pose")}});
+
+    for (Hand& h : a.hands) {
+        XrActionSpaceCreateInfo asci2{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        asci2.action = h.pose;
+        asci2.poseInActionSpace.orientation.w = 1;
+        XR_CHECK(xrCreateActionSpace(a.session, &asci2, &h.space));
+    }
 
     XrSessionActionSetsAttachInfo att{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     att.countActionSets = 1;
@@ -463,43 +702,105 @@ bool initXr(App& a) {
             std::vector<float> rates(n);
             enumRates(a.session, n, &n, rates.data());
             float best = 0, best60 = 0;
-            for (float r : rates) {
+            for (float rr : rates) {
                 char buf[16];
-                snprintf(buf, sizeof buf, "%.0f ", r);
+                snprintf(buf, sizeof buf, "%.0f ", rr);
                 a.refreshRates += buf;
-                best = std::max(best, r);
-                if (std::fabs(std::fmod(r, 60.0f)) < 0.5f) best60 = std::max(best60, r);
+                best = std::max(best, rr);
+                if (std::fabs(std::fmod(rr, 60.0f)) < 0.5f) best60 = std::max(best60, rr);
             }
             float want = best60 > 0 ? best60 : best;
             if (want > 0 && XR_SUCCEEDED(requestRate(a.session, want))) a.refreshRate = want;
         }
     }
 
-    LOGI("OpenXR ready. cylinder=%d pico_controllers=%d format=0x%llx", a.hasCylinder, a.hasPicoControllers,
-         (long long)a.swapFormat);
+    initPassthrough(a);
+    LOGI("OpenXR ready. cylinder=%d pico=%d passthrough=%d %s", a.hasCylinder, a.hasPicoControllers,
+         a.passthroughOk, a.bindingInfo.c_str());
     return true;
 }
 
-// ---------------------------------------------------------------- per-frame
+// ---------------------------------------------------------------- input
 
-// Puts the screen straight ahead of where you're looking (keeps pitch so it works lying down, drops roll).
 void doRecenter(App& a, XrTime t) {
     XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
     if (XR_FAILED(xrLocateSpace(a.viewSpace, a.localSpace, t, &loc))) return;
     if (!(loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) return;
-    XrVector3f fwd = quatRotate(loc.pose.orientation, {0, 0, -1});
-    float yaw = std::atan2(-fwd.x, -fwd.z);
-    float pitch = std::asin(clampf(fwd.y, -1.f, 1.f));
-    a.anchor.orientation = quatMul(quatAxisAngle(0, 1, 0, yaw), quatAxisAngle(1, 0, 0, pitch));
+    a.anchor.orientation = levelled(loc.pose.orientation);
     a.anchor.position = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) ? loc.pose.position
                                                                                      : XrVector3f{0, 0, 0};
     a.anchored = true;
+}
+
+void placeMenu(App& a, XrTime t) {
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    if (XR_FAILED(xrLocateSpace(a.viewSpace, a.localSpace, t, &loc))) return;
+    XrQuaternionf q = levelled(loc.pose.orientation);
+    a.menuPose.orientation = q;
+    a.menuPose.position = add(loc.pose.position, quatRotate(q, {0, -0.1f, -1.1f}));
 }
 
 float deadzone(float v) {
     const float dz = 0.25f;
     if (std::fabs(v) < dz) return 0;
     return (v - std::copysign(dz, v)) / (1 - dz);
+}
+
+void showToast(App& a, const std::string& s) {
+    a.toast = s;
+    a.toastTime = 2.0f;
+    a.menuDirty = true;
+}
+
+void applyShape(App& a, const ScreenShape& s) {
+    a.settings.shape = s;
+    a.settingsDirty = true;
+    a.idleTime = 0;
+}
+
+// Changes the selected menu item's value (dir = +1 / -1), or runs it (dir = 0, "A").
+void menuActivate(App& a, int dir) {
+    Settings& s = a.settings;
+    int step = dir == 0 ? 1 : dir;
+    auto cyc = [&](int& v, int n) { v = ((v + step) % n + n) % n; };
+    switch (a.menuSel) {
+        case M_SHAPE: {
+            static int preset = 0;
+            preset = ((preset + step) % kPresetCount + kPresetCount) % kPresetCount;
+            applyShape(a, kPresets[preset].shape);
+            showToast(a, kPresets[preset].name);
+            break;
+        }
+        case M_GLOW: cyc(s.glow, 4); break;
+        case M_PASSTHROUGH:
+            if (!a.passthroughOk) { showToast(a, "Passthrough isn't available to apps on this headset"); return; }
+            cyc(s.passthrough, 2);
+            break;
+        case M_3D: cyc(s.mode3d, 3); break;
+        case M_SWAP: cyc(s.swapEyes, 2); break;
+        case M_SHARPEN: cyc(s.sharpen, 3); a.screenDirty = true; break;
+        case M_SCANLINES: cyc(s.scanlines, 2); a.screenDirty = true; break;
+        case M_LOAD1: case M_LOAD2: case M_LOAD3: {
+            int i = a.menuSel - M_LOAD1;
+            if (!s.favSet[i]) { showToast(a, "Favourite " + std::to_string(i + 1) + " is empty"); return; }
+            applyShape(a, s.favourites[i]);
+            showToast(a, "Loaded favourite " + std::to_string(i + 1));
+            break;
+        }
+        case M_SAVE1: case M_SAVE2: case M_SAVE3: {
+            if (dir != 0) return;
+            int i = a.menuSel - M_SAVE1;
+            s.favourites[i] = s.shape;
+            s.favSet[i] = true;
+            showToast(a, "Saved favourite " + std::to_string(i + 1));
+            break;
+        }
+        case M_INFO: a.showInfo = !a.showInfo; a.screenDirty = true; break;
+        case M_CLOSE: if (dir == 0) a.menuOpen = false; break;
+    }
+    a.settingsDirty = true;
+    a.idleTime = 0;
+    a.menuDirty = true;
 }
 
 void handleInput(App& a, XrTime t, float dt) {
@@ -516,71 +817,205 @@ void handleInput(App& a, XrTime t, float dt) {
         xrGetActionStateVector2f(a.session, &gi, &s);
         return s.isActive ? s.currentState : XrVector2f{0, 0};
     };
-    XrVector2f r = vec2(a.rightStick);
-    XrVector2f l = vec2(a.leftStick);
+    auto boolean = [&](XrAction act) {
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.action = act;
+        XrActionStateBoolean s{XR_TYPE_ACTION_STATE_BOOLEAN};
+        xrGetActionStateBoolean(a.session, &gi, &s);
+        return s.isActive && s.currentState;
+    };
+    auto floatv = [&](XrAction act) {
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.action = act;
+        XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
+        xrGetActionStateFloat(a.session, &gi, &s);
+        return s.isActive ? s.currentState : 0.0f;
+    };
 
-    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
-    gi.action = a.recenter;
-    XrActionStateBoolean b{XR_TYPE_ACTION_STATE_BOOLEAN};
-    xrGetActionStateBoolean(a.session, &gi, &b);
-    bool down = b.isActive && b.currentState;
-    if (down && !a.recenterWasDown) doRecenter(a, t);
-    a.recenterWasDown = down;
+    XrVector2f r = vec2(a.rightStick), l = vec2(a.leftStick);
+    bool aDown = boolean(a.buttonA), bDown = boolean(a.buttonB);
+    bool aPressed = aDown && !a.aWasDown, bPressed = bDown && !a.bWasDown;
+    a.aWasDown = aDown;
+    a.bWasDown = bDown;
 
-    gi.action = a.info;
-    XrActionStateBoolean ib{XR_TYPE_ACTION_STATE_BOOLEAN};
-    xrGetActionStateBoolean(a.session, &gi, &ib);
-    bool idown = ib.isActive && ib.currentState;
-    if (idown && !a.infoWasDown) a.showInfo = !a.showInfo;
-    a.infoWasDown = idown;
+    if (bPressed) {
+        a.menuOpen = !a.menuOpen;
+        if (a.menuOpen) { placeMenu(a, t); a.menuDirty = true; }
+    }
 
-    float ry = deadzone(r.y), rx = deadzone(r.x), ly = deadzone(l.y);
-    Settings& s = a.settings;
-    if (ry != 0 || rx != 0 || ly != 0) {
-        s.distance = clampf(s.distance * std::exp(ry * dt * 0.8f), 0.8f, 30.0f);   // push away / pull closer
-        s.width = clampf(s.width * std::exp(rx * dt * 0.8f), 0.5f, 60.0f);         // bigger / smaller
-        s.curve = clampf(s.curve + ly * dt * 0.5f, 0.0f, 1.0f);                     // more / less curve
-        a.settingsDirty = true;
-        a.idleTime = 0;
-    } else if (a.settingsDirty) {
+    if (a.menuOpen) {
+        // Either stick: up/down to move, left/right to change; A / X to select.
+        float y = deadzone(l.y) + deadzone(r.y), x = deadzone(l.x) + deadzone(r.x);
+        int dir = 0;
+        if (y > 0.5f) dir = 1; else if (y < -0.5f) dir = 2;
+        else if (x > 0.5f) dir = 3; else if (x < -0.5f) dir = 4;
+        bool fire = false;
+        if (dir != a.menuStickDir) {          // just pushed: act at once
+            a.menuStickDir = dir;
+            a.menuRepeat = 0;
+            fire = dir != 0;
+        } else if (dir != 0) {                // held: repeat after a pause
+            a.menuRepeat += dt;
+            if (a.menuRepeat > 0.45f) { fire = true; a.menuRepeat = 0.3f; }
+        }
+        if (fire) {
+            if (dir == 1) a.menuSel = (a.menuSel + M_COUNT - 1) % M_COUNT;
+            if (dir == 2) a.menuSel = (a.menuSel + 1) % M_COUNT;
+            if (dir == 3) menuActivate(a, +1);
+            if (dir == 4) menuActivate(a, -1);
+            a.menuDirty = true;
+        }
+        if (aPressed) menuActivate(a, 0);
+    } else {
+        if (aPressed) doRecenter(a, t);
+        float ry = deadzone(r.y), rx = deadzone(r.x), ly = deadzone(l.y);
+        ScreenShape& s = a.settings.shape;
+        if (ry != 0 || rx != 0 || ly != 0) {
+            s.distance = clampf(s.distance * std::exp(ry * dt * 0.8f), 0.8f, 30.0f);  // push away / pull closer
+            s.width = clampf(s.width * std::exp(rx * dt * 0.8f), 0.5f, 60.0f);        // bigger / smaller
+            s.curve = clampf(s.curve + ly * dt * 0.5f, 0.0f, 1.0f);                    // more / less curve
+            a.settingsDirty = true;
+            a.idleTime = 0;
+        }
+    }
+
+    // Grab and move: hold grip on either controller; the screen follows your hand.
+    for (Hand& h : a.hands) {
+        bool held = floatv(h.grab) > 0.6f;
+        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        bool tracked = XR_SUCCEEDED(xrLocateSpace(h.space, a.localSpace, t, &loc)) &&
+                       (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+                       (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT);
+        if (held && tracked && !h.grabbing && !a.hands[0].grabbing && !a.hands[1].grabbing) {
+            h.grabbing = true;
+            h.grabOffset = poseMul(poseInv(loc.pose), a.anchor);
+        } else if (!held) {
+            if (h.grabbing) { a.settingsDirty = true; a.idleTime = 0; }
+            h.grabbing = false;
+        }
+        if (h.grabbing && tracked) {
+            XrPosef p = poseMul(loc.pose, h.grabOffset);
+            a.anchor.position = p.position;
+            a.anchor.orientation = levelled(p.orientation);
+        }
+    }
+
+    if (a.settingsDirty) {
         a.idleTime += dt;
-        if (a.idleTime > 1.0f) { saveSettings(s); a.settingsDirty = false; }
+        if (a.idleTime > 1.0f && !a.hands[0].grabbing && !a.hands[1].grabbing) {
+            saveSettings(a.settings);
+            a.settingsDirty = false;
+        }
     }
 }
 
-// Software-renders the status screen (background + wrapped text) into a.overlay (RGBA, top-down).
-void renderStatusImage(App& a, const std::string& text, const uint8_t bg[3]) {
-    const int W = a.swapW, H = a.swapH, scale = 2, margin = 80;
-    const int cw = kGlyphW * scale, ch = kGlyphH * scale;
-    const int cols = (W - 2 * margin) / cw;
-    a.overlay.resize((size_t)W * H * 4);
-    for (size_t i = 0; i < a.overlay.size(); i += 4) {
-        a.overlay[i] = bg[0]; a.overlay[i + 1] = bg[1]; a.overlay[i + 2] = bg[2]; a.overlay[i + 3] = 255;
-    }
-    int col = 0, row = 0;
-    auto newline = [&] { col = 0; row++; };
-    for (char c : text) {
-        if (c == '\n') { newline(); continue; }
-        if (col >= cols) newline();
-        int y0 = margin + row * ch, x0 = margin + col * cw;
-        if (y0 + ch > H - margin) break;
-        if (c >= 32 && c < 127) {
-            const uint16_t* g = kFont[c - 32];
-            for (int gy = 0; gy < kGlyphH; gy++) {
-                for (int gx = 0; gx < kGlyphW; gx++) {
-                    if (!((g[gy] >> (15 - gx)) & 1)) continue;
-                    for (int sy = 0; sy < scale; sy++)
-                        for (int sx = 0; sx < scale; sx++) {
-                            size_t o = ((size_t)(y0 + gy * scale + sy) * W + (x0 + gx * scale + sx)) * 4;
-                            a.overlay[o] = a.overlay[o + 1] = a.overlay[o + 2] = 235;
-                        }
+// ---------------------------------------------------------------- video and glow
+
+void computeAverages(App& a) {
+    const uvcsrc::Frame& f = a.frame;
+    if (f.width <= 0) return;
+    for (int gy = 0; gy < App::kAvgH; gy++) {
+        for (int gx = 0; gx < App::kAvgW; gx++) {
+            float acc[3] = {0, 0, 0};
+            const int S = 3;
+            for (int sy = 0; sy < S; sy++)
+                for (int sx = 0; sx < S; sx++) {
+                    int x = (int)((gx + (sx + 0.5f) / S) * f.width / App::kAvgW);
+                    int y = (int)((gy + (sy + 0.5f) / S) * f.height / App::kAvgH);
+                    float Y, U, V;
+                    if (f.format == uvcsrc::Format::YUY2) {
+                        const uint8_t* px = f.data.data() + ((size_t)y * f.width + (x & ~1)) * 2;
+                        Y = ((x & 1) ? px[2] : px[0]) / 255.0f;
+                        U = (px[1] / 255.0f - 0.5f) * (255.0f / 224.0f);
+                        V = (px[3] / 255.0f - 0.5f) * (255.0f / 224.0f);
+                        Y = (Y - 16.0f / 255.0f) * (255.0f / 219.0f);
+                        acc[0] += Y + 1.5748f * V;
+                        acc[1] += Y - 0.1873f * U - 0.4681f * V;
+                        acc[2] += Y + 1.8556f * U;
+                    } else {
+                        size_t ySize = (size_t)f.width * f.height, cSize = (size_t)f.chromaW * f.chromaH;
+                        int cx = x * f.chromaW / f.width, cy = y * f.chromaH / f.height;
+                        Y = f.data[(size_t)y * f.width + x] / 255.0f;
+                        U = f.data[ySize + (size_t)cy * f.chromaW + cx] / 255.0f - 0.5f;
+                        V = f.data[ySize + cSize + (size_t)cy * f.chromaW + cx] / 255.0f - 0.5f;
+                        acc[0] += Y + 1.402f * V;
+                        acc[1] += Y - 0.344136f * U - 0.714136f * V;
+                        acc[2] += Y + 1.772f * U;
+                    }
                 }
+            for (int c = 0; c < 3; c++) {
+                float v = clampf(acc[c] / (S * S), 0, 1);
+                // smooth over time so the glow doesn't flicker
+                a.avg[gy][gx][c] = a.avgValid ? a.avg[gy][gx][c] * 0.6f + v * 0.4f : v;
             }
         }
-        col++;
     }
-    glBindTexture(GL_TEXTURE_2D, a.overlayTex);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, a.overlay.data());
+    a.avgValid = true;
+    a.glowFresh = true;
+}
+
+const float kGlowScale = 2.6f;   // glow layer size relative to the screen
+
+// Builds the glow image: picture colours spread outwards from the screen edges and fading away.
+void updateGlow(App& a) {
+    const Swapchain& sc = a.glowSc;
+    const int W = sc.w, H = sc.h;
+    std::vector<float> img((size_t)W * H * 4, 0.0f);
+    float strength = kGlowStrength[a.settings.glow];
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            // position in screen units (0..1 = on the screen)
+            float sx = ((x + 0.5f) / W - 0.5f) * kGlowScale + 0.5f;
+            float sy = ((y + 0.5f) / H - 0.5f) * kGlowScale + 0.5f;
+            float cx = clampf(sx, 0, 1), cy = clampf(sy, 0, 1);
+            float dx = sx - cx, dy = (sy - cy) * 9.0f / 16.0f;
+            float d = std::sqrt(dx * dx + dy * dy);
+            float fall = std::exp(-d * 3.2f) * strength;
+            // sample the averaged picture just inside the nearest edge point
+            float gx = clampf(cx * App::kAvgW - 0.5f, 0, App::kAvgW - 1.001f);
+            float gy = clampf(cy * App::kAvgH - 0.5f, 0, App::kAvgH - 1.001f);
+            int ix = (int)gx, iy = (int)gy;
+            float fx = gx - ix, fy = gy - iy;
+            float* o = &img[((size_t)y * W + x) * 4];
+            for (int c = 0; c < 3; c++) {
+                float v = a.avg[iy][ix][c] * (1 - fx) * (1 - fy) + a.avg[iy][ix + 1][c] * fx * (1 - fy) +
+                          a.avg[iy + 1][ix][c] * (1 - fx) * fy + a.avg[iy + 1][ix + 1][c] * fx * fy;
+                o[c] = v;
+            }
+            o[3] = fall;
+        }
+    }
+    // soften: two box blurs
+    std::vector<float> tmp(img.size());
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                for (int c = 0; c < 4; c++) {
+                    float s = 0; int n = 0;
+                    for (int k = -3; k <= 3; k++) {
+                        int xx = std::min(W - 1, std::max(0, x + k));
+                        s += img[((size_t)y * W + xx) * 4 + c]; n++;
+                    }
+                    tmp[((size_t)y * W + x) * 4 + c] = s / n;
+                }
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                for (int c = 0; c < 4; c++) {
+                    float s = 0; int n = 0;
+                    for (int k = -3; k <= 3; k++) {
+                        int yy = std::min(H - 1, std::max(0, y + k));
+                        s += tmp[((size_t)yy * W + x) * 4 + c]; n++;
+                    }
+                    img[((size_t)y * W + x) * 4 + c] = s / n;
+                }
+    }
+    a.glowPixels.resize((size_t)W * H * 4);
+    for (size_t i = 0; i < (size_t)W * H; i++) {
+        float al = clampf(img[i * 4 + 3], 0, 1);
+        for (int c = 0; c < 3; c++) a.glowPixels[i * 4 + c] = (uint8_t)(clampf(img[i * 4 + c] * al, 0, 1) * 255.0f);
+        a.glowPixels[i * 4 + 3] = (uint8_t)(al * 255.0f);
+    }
+    uploadToSwapchain(a.glowSc, a.glowPixels);
 }
 
 const char* statusName(int st) {
@@ -593,8 +1028,8 @@ const char* statusName(int st) {
     }
 }
 
-// Draws the newest video frame (or a status colour) into the swapchain if anything changed.
-void updateSwapchain(App& a) {
+// Draws the newest video frame (or the status/info screen) into the screen swapchain if anything changed.
+void updateScreen(App& a) {
     int st = (int)uvcsrc::status();
     bool newFrame = false;
     if (st == (int)uvcsrc::Status::Streaming) {
@@ -606,7 +1041,6 @@ void updateSwapchain(App& a) {
             a.videoH = h;
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
             if (f.format == uvcsrc::Format::YUY2) {
-                glBindTexture(GL_TEXTURE_2D, a.videoTex);
                 if (a.texW != w / 2 || a.texH != h) {
                     glDeleteTextures(1, &a.videoTex);
                     glGenTextures(1, &a.videoTex);
@@ -615,6 +1049,7 @@ void updateSwapchain(App& a) {
                     a.texW = w / 2;
                     a.texH = h;
                 }
+                glBindTexture(GL_TEXTURE_2D, a.videoTex);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w / 2, h, GL_RGBA, GL_UNSIGNED_BYTE, f.data.data());
                 a.planar = false;
             } else {
@@ -631,7 +1066,8 @@ void updateSwapchain(App& a) {
                 glBindTexture(GL_TEXTURE_2D, a.planeTex[0]);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, f.data.data());
                 glBindTexture(GL_TEXTURE_2D, a.planeTex[1]);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.chromaW, f.chromaH, GL_RED, GL_UNSIGNED_BYTE, f.data.data() + ySize);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.chromaW, f.chromaH, GL_RED, GL_UNSIGNED_BYTE,
+                                f.data.data() + ySize);
                 glBindTexture(GL_TEXTURE_2D, a.planeTex[2]);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.chromaW, f.chromaH, GL_RED, GL_UNSIGNED_BYTE,
                                 f.data.data() + ySize + cSize);
@@ -640,77 +1076,120 @@ void updateSwapchain(App& a) {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             a.haveVideo = true;
             a.statUploads++;
+            if (a.settings.glow > 0 && (++a.glowCounter % 2) == 0) computeAverages(a);
         }
     }
+
     bool showVideo = st == (int)uvcsrc::Status::Streaming && a.haveVideo && !a.showInfo;
     std::string text;
     if (!showVideo) {
         std::string javaText;
         { std::lock_guard<std::mutex> l(g_javaTextMutex); javaText = g_javaText; }
-        char stats[320];
+        char stats[400];
         snprintf(stats, sizeof stats,
-                 "\nFrames from card: %.1f/s   shown: %.1f/s   decode: %.1f ms\nHeadset: %.1f fps, refresh %s (available: %s)",
+                 "\nFrames from card: %.1f/s   shown: %.1f/s   decode: %.1f ms\n"
+                 "Headset: %.1f fps, refresh %s (available: %s)\nPassthrough: %s   Controls: %s",
                  a.cardFps, a.uploadFps, uvcsrc::decodeMs(), a.displayFps,
-                 a.refreshRate > 0 ? (std::to_string((int)a.refreshRate) + " Hz").c_str() : "default",
-                 a.refreshRates.empty() ? "unknown" : a.refreshRates.c_str());
+                 a.refreshRate > 0 ? (std::to_string((int)a.refreshRate) + " Hz").c_str() : "system default",
+                 a.refreshRates.empty() ? "not reported" : a.refreshRates.c_str(),
+                 a.passthroughOk ? "available" : "not available", a.bindingInfo.c_str());
         text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() + stats +
-               "\n\nA / X = recenter   B / Y = this info on/off\nright stick = distance & size   left stick = curve";
+               "\n\nB / Y = menu   A / X = recenter   grip = grab & move\n"
+               "right stick = distance & size   left stick = curve";
     }
-    if (!newFrame && a.swapHasImage && (showVideo || (st == a.drawnStatus && text == a.drawnText))) return;
+    bool redraw = newFrame || !a.screen.hasImage || a.screenDirty ||
+                  (!showVideo && (st != a.drawnStatus || text != a.drawnText));
+    if (!redraw) return;
+    a.screenDirty = false;
+
+    if (!showVideo) {
+        uint8_t bg[3] = {10, 16, 40};
+        if (st == (int)uvcsrc::Status::NoFormat || st == (int)uvcsrc::Status::Failed) { bg[0] = 70; bg[1] = 8; bg[2] = 8; }
+        else if (st == (int)uvcsrc::Status::Opening || st == (int)uvcsrc::Status::Streaming) { bg[0] = bg[1] = bg[2] = 30; }
+        // Biggest text that fits.
+        int scale = 2, margin = 60;
+        if (countRows(text, (a.screen.w - 2 * margin) / (kGlyphW * 2)) * kGlyphH * 2 > a.screen.h - 2 * margin) scale = 1;
+        drawText(a.overlay, a.screen.w, a.screen.h, text, bg, scale, margin);
+        glBindTexture(GL_TEXTURE_2D, a.overlayTex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, a.screen.w, a.screen.h, GL_RGBA, GL_UNSIGNED_BYTE, a.overlay.data());
+    }
 
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    if (XR_FAILED(xrAcquireSwapchainImage(a.swapchain, &ai, &idx))) return;
+    if (XR_FAILED(xrAcquireSwapchainImage(a.screen.handle, &ai, &idx))) return;
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wi.timeout = XR_INFINITE_DURATION;
-    xrWaitSwapchainImage(a.swapchain, &wi);
+    xrWaitSwapchainImage(a.screen.handle, &wi);
 
     glBindFramebuffer(GL_FRAMEBUFFER, a.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.swapImages[idx].image, 0);
-    glViewport(0, 0, a.swapW, a.swapH);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.screen.images[idx].image, 0);
+    glViewport(0, 0, a.screen.w, a.screen.h);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glUseProgram(a.program);
     glBindVertexArray(a.vao);
+    GLuint prog = a.program;
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, a.videoTex);
-    glUniform1i(glGetUniformLocation(a.program, "uTex"), 0);
-    glUniform2i(glGetUniformLocation(a.program, "uVideo"), a.videoW, a.videoH);
-    glUniform2i(glGetUniformLocation(a.program, "uTarget"), a.swapW, a.swapH);
-    glUniform1i(glGetUniformLocation(a.program, "uLinearize"), a.swapFormat == GL_SRGB8_ALPHA8 ? 1 : 0);
-
-    if (!showVideo) {
-        // Status colours: dark blue = no card, grey = card found / waiting for video, dark red = problem.
-        uint8_t bg[3] = {10, 16, 40};
-        if (st == (int)uvcsrc::Status::NoFormat || st == (int)uvcsrc::Status::Failed) { bg[0] = 70; bg[1] = 8; bg[2] = 8; }
-        else if (st == (int)uvcsrc::Status::Opening || st == (int)uvcsrc::Status::Streaming) { bg[0] = bg[1] = bg[2] = 30; }
-        renderStatusImage(a, text, bg);
-        glBindFramebuffer(GL_FRAMEBUFFER, a.fbo);
-        glUseProgram(a.program);
-        glBindVertexArray(a.vao);
-    }
+    glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, a.overlayTex);
-    glUniform1i(glGetUniformLocation(a.program, "uOverlay"), 1);
+    glUniform1i(glGetUniformLocation(prog, "uOverlay"), 1);
     const char* planeNames[3] = {"uY", "uU", "uV"};
     for (int i = 0; i < 3; i++) {
         glActiveTexture(GL_TEXTURE2 + i);
         glBindTexture(GL_TEXTURE_2D, a.planeTex[i]);
-        glUniform1i(glGetUniformLocation(a.program, planeNames[i]), 2 + i);
+        glUniform1i(glGetUniformLocation(prog, planeNames[i]), 2 + i);
     }
-    glUniform1i(glGetUniformLocation(a.program, "uPlanar"), a.planar ? 1 : 0);
-    glUniform2i(glGetUniformLocation(a.program, "uChroma"), a.chromaW, a.chromaH);
     glActiveTexture(GL_TEXTURE0);
-    glUniform1i(glGetUniformLocation(a.program, "uMode"), showVideo ? 0 : 2);
+    glUniform1i(glGetUniformLocation(prog, "uPlanar"), a.planar ? 1 : 0);
+    glUniform2i(glGetUniformLocation(prog, "uChroma"), a.chromaW, a.chromaH);
+    glUniform2i(glGetUniformLocation(prog, "uVideo"), a.videoW, a.videoH);
+    glUniform2i(glGetUniformLocation(prog, "uTarget"), a.screen.w, a.screen.h);
+    glUniform1i(glGetUniformLocation(prog, "uLinearize"), a.swapFormat == GL_SRGB8_ALPHA8 ? 1 : 0);
+    glUniform1f(glGetUniformLocation(prog, "uSharpen"), kSharpenAmount[a.settings.sharpen]);
+    glUniform1f(glGetUniformLocation(prog, "uScanlines"), a.settings.scanlines ? 0.35f : 0.0f);
+    glUniform1i(glGetUniformLocation(prog, "uMode"), showVideo ? 0 : 2);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    xrReleaseSwapchainImage(a.swapchain, &ri);
-    a.swapHasImage = true;
+    xrReleaseSwapchainImage(a.screen.handle, &ri);
+    a.screen.hasImage = true;
     a.drawnStatus = st;
     a.drawnText = text;
 }
+
+void updateMenu(App& a) {
+    if (!a.menuDirty) return;
+    a.menuDirty = false;
+    const Settings& s = a.settings;
+    auto fav = [&](int i, bool save) {
+        std::string t = save ? "Save as favourite " : "Load favourite ";
+        t += std::to_string(i + 1);
+        if (!save) t += s.favSet[i] ? "" : "   (empty)";
+        return t;
+    };
+    std::string lines[M_COUNT];
+    lines[M_SHAPE] = "Screen shape:  < presets >";
+    lines[M_GLOW] = std::string("Ambient glow:  ") + kGlowNames[s.glow];
+    lines[M_PASSTHROUGH] = std::string("Passthrough:  ") + (!a.passthroughOk ? "not available" : (s.passthrough ? "On" : "Off"));
+    lines[M_3D] = std::string("3D mode:  ") + k3dNames[s.mode3d];
+    lines[M_SWAP] = std::string("Swap 3D eyes:  ") + (s.swapEyes ? "On" : "Off");
+    lines[M_SHARPEN] = std::string("Sharpen:  ") + kSharpenNames[s.sharpen];
+    lines[M_SCANLINES] = std::string("Scanlines:  ") + (s.scanlines ? "On" : "Off");
+    for (int i = 0; i < 3; i++) { lines[M_LOAD1 + i] = fav(i, false); lines[M_SAVE1 + i] = fav(i, true); }
+    lines[M_INFO] = std::string("Info screen:  ") + (a.showInfo ? "On" : "Off");
+    lines[M_CLOSE] = "Close menu";
+    std::string text = "  BIG SCREEN MENU\n";
+    for (int i = 0; i < M_COUNT; i++) text += "  " + lines[i] + "\n";
+    text += "\n  " + (a.toastTime > 0 ? a.toast : std::string("stick: choose / change    A: select"));
+    uint8_t bg[3] = {18, 22, 34};
+    drawText(a.overlay, a.menuSc.w, a.menuSc.h, text, bg, 1, 24, a.menuSel + 1);
+    uploadToSwapchain(a.menuSc, a.overlay);
+}
+
+// ---------------------------------------------------------------- frame
 
 void renderFrame(App& a, float dt) {
     XrFrameWaitInfo fwi{XR_TYPE_FRAME_WAIT_INFO};
@@ -721,6 +1200,7 @@ void renderFrame(App& a, float dt) {
 
     if (a.state == XR_SESSION_STATE_FOCUSED) handleInput(a, fs.predictedDisplayTime, dt);
     if (!a.anchored) doRecenter(a, fs.predictedDisplayTime);
+    if (a.toastTime > 0) { a.toastTime -= dt; if (a.toastTime <= 0) a.menuDirty = true; }
 
     a.statDisplayFrames++;
     a.statTimer += dt;
@@ -735,56 +1215,102 @@ void renderFrame(App& a, float dt) {
         a.statTimer = 0;
     }
 
-    updateSwapchain(a);
+    setPassthrough(a, a.settings.passthrough != 0);
+    updateScreen(a);
+    bool glowOn = a.settings.glow > 0 && a.avgValid && a.haveVideo && !a.showInfo;
+    if (glowOn && a.glowFresh) { updateGlow(a); a.glowFresh = false; }
+    if (a.menuOpen) updateMenu(a);
 
-    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    XrCompositionLayerCylinderKHR cyl{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
-    const XrCompositionLayerBaseHeader* layers[1];
-    uint32_t layerCount = 0;
+    // Layers, bottom to top: passthrough, glow, screen (one per eye in 3D), menu.
+    std::vector<const XrCompositionLayerBaseHeader*> layers;
+    XrCompositionLayerPassthroughFB ptLayer{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+    XrCompositionLayerQuad quads[4];
+    XrCompositionLayerCylinderKHR cyls[3];
+    int nq = 0, nc = 0;
 
-    if (fs.shouldRender && a.swapHasImage && a.anchored) {
-        const Settings& s = a.settings;
-        float aspect = (float)a.videoW / (float)a.videoH;
-        XrSwapchainSubImage sub{};
-        sub.swapchain = a.swapchain;
-        sub.imageRect = {{0, 0}, {a.swapW, a.swapH}};
-
-        // curve = 0..1 maps to radius = distance / curve: at 1 the cylinder is centred on your head.
-        float radius = s.curve > 0.02f ? s.distance / s.curve : 0;
-        float angle = radius > 0 ? s.width / radius : 0;
-        bool curved = a.hasCylinder && radius > 0 && angle > 0.01f;
-
-        if (curved) {
+    if (fs.shouldRender) {
+        if (a.passthroughRunning) {
+            ptLayer.layerHandle = a.passthroughLayer;
+            layers.push_back((XrCompositionLayerBaseHeader*)&ptLayer);
+        }
+        if (a.screen.hasImage && a.anchored) {
+            const ScreenShape& s = a.settings.shape;
+            float aspect = (float)a.videoW / (float)a.videoH;
+            float height = s.width / aspect;
+            float radius = s.curve > 0.02f ? s.distance / s.curve : 0;
+            float angle = radius > 0 ? s.width / radius : 0;
+            bool curved = a.hasCylinder && radius > 0 && angle > 0.01f;
             angle = std::min(angle, 2 * kPi * 0.98f);
-            cyl.space = a.localSpace;
-            cyl.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            cyl.subImage = sub;
-            cyl.pose.orientation = a.anchor.orientation;
-            XrVector3f off = quatRotate(a.anchor.orientation, {0, 0, -(s.distance - radius)});
-            cyl.pose.position = {a.anchor.position.x + off.x, a.anchor.position.y + off.y,
-                                 a.anchor.position.z + off.z};
-            cyl.radius = radius;
-            cyl.centralAngle = angle;
-            cyl.aspectRatio = aspect;
-            layers[layerCount++] = (XrCompositionLayerBaseHeader*)&cyl;
-        } else {
-            quad.space = a.localSpace;
-            quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-            quad.subImage = sub;
-            quad.pose.orientation = a.anchor.orientation;
-            XrVector3f off = quatRotate(a.anchor.orientation, {0, 0, -s.distance});
-            quad.pose.position = {a.anchor.position.x + off.x, a.anchor.position.y + off.y,
-                                  a.anchor.position.z + off.z};
-            quad.size = {s.width, s.width / aspect};
-            layers[layerCount++] = (XrCompositionLayerBaseHeader*)&quad;
+            XrCompositionLayerFlags blend = a.passthroughRunning ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
+
+            auto addLayer = [&](const Swapchain& sc, XrRect2Di rect, XrEyeVisibility eye, float extraDist,
+                                float scale, XrCompositionLayerFlags flags) {
+                XrSwapchainSubImage sub{};
+                sub.swapchain = sc.handle;
+                sub.imageRect = rect;
+                if (curved) {
+                    XrCompositionLayerCylinderKHR& c = cyls[nc++];
+                    c = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+                    c.layerFlags = flags;
+                    c.space = a.localSpace;
+                    c.eyeVisibility = eye;
+                    c.subImage = sub;
+                    float r = radius + extraDist;
+                    c.radius = r;
+                    c.centralAngle = std::min(angle * scale * radius / r, 2 * kPi * 0.98f);
+                    c.aspectRatio = (r * c.centralAngle) / (height * scale);
+                    c.pose.orientation = a.anchor.orientation;
+                    c.pose.position = add(a.anchor.position, quatRotate(a.anchor.orientation, {0, 0, -(s.distance - radius)}));
+                    layers.push_back((XrCompositionLayerBaseHeader*)&c);
+                } else {
+                    XrCompositionLayerQuad& q = quads[nq++];
+                    q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+                    q.layerFlags = flags;
+                    q.space = a.localSpace;
+                    q.eyeVisibility = eye;
+                    q.subImage = sub;
+                    q.pose.orientation = a.anchor.orientation;
+                    q.pose.position = add(a.anchor.position, quatRotate(a.anchor.orientation, {0, 0, -(s.distance + extraDist)}));
+                    q.size = {s.width * scale, height * scale};
+                    layers.push_back((XrCompositionLayerBaseHeader*)&q);
+                }
+            };
+
+            if (glowOn && a.glowSc.hasImage)
+                addLayer(a.glowSc, {{0, 0}, {a.glowSc.w, a.glowSc.h}}, XR_EYE_VISIBILITY_BOTH, 0.4f, kGlowScale,
+                         XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT);
+
+            int W = a.screen.w, H = a.screen.h;
+            int m3d = a.showInfo || !a.haveVideo ? 0 : a.settings.mode3d;
+            if (m3d == 0) {
+                addLayer(a.screen, {{0, 0}, {W, H}}, XR_EYE_VISIBILITY_BOTH, 0, 1, blend);
+            } else {
+                // GL images are bottom-up: the top half of the picture is at y = H/2.
+                XrRect2Di first = m3d == 1 ? XrRect2Di{{0, 0}, {W / 2, H}} : XrRect2Di{{0, H / 2}, {W, H / 2}};
+                XrRect2Di second = m3d == 1 ? XrRect2Di{{W / 2, 0}, {W / 2, H}} : XrRect2Di{{0, 0}, {W, H / 2}};
+                bool sw = a.settings.swapEyes != 0;
+                addLayer(a.screen, sw ? second : first, XR_EYE_VISIBILITY_LEFT, 0, 1, blend);
+                addLayer(a.screen, sw ? first : second, XR_EYE_VISIBILITY_RIGHT, 0, 1, blend);
+            }
+        }
+        if (a.menuOpen && a.menuSc.hasImage) {
+            XrCompositionLayerQuad& q = quads[nq++];
+            q = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+            q.space = a.localSpace;
+            q.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            q.subImage.swapchain = a.menuSc.handle;
+            q.subImage.imageRect = {{0, 0}, {a.menuSc.w, a.menuSc.h}};
+            q.pose = a.menuPose;
+            q.size = {0.9f, 0.9f * a.menuSc.h / a.menuSc.w};
+            layers.push_back((XrCompositionLayerBaseHeader*)&q);
         }
     }
 
     XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
     fei.displayTime = fs.predictedDisplayTime;
     fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    fei.layerCount = layerCount;
-    fei.layers = layers;
+    fei.layerCount = (uint32_t)layers.size();
+    fei.layers = layers.data();
     XR_CHECK(xrEndFrame(a.session, &fei));
 }
 
@@ -810,20 +1336,17 @@ void pollXrEvents(App& a) {
         } else if (ev.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             a.anchored = false;   // user recentred with the system button: follow it
         }
-        ev = {XR_TYPE_EVENT_DATA_BUFFER};
+        ev = XrEventDataBuffer{XR_TYPE_EVENT_DATA_BUFFER};
     }
 }
 
-void onAppCmd(android_app* app, int32_t cmd) {
-    App& a = *(App*)app->userData;
-    if (cmd == APP_CMD_RESUME) a.resumed = true;
-    if (cmd == APP_CMD_PAUSE) a.resumed = false;
-}
+void onAppCmd(android_app*, int32_t) {}
 
 }  // namespace
 
 void android_main(android_app* app) {
-    App a;
+    App* ap = new App();   // large (glow buffers): keep it off the stack
+    App& a = *ap;
     a.android = app;
     app->userData = &a;
     app->onAppCmd = onAppCmd;
@@ -855,8 +1378,9 @@ void android_main(android_app* app) {
         renderFrame(a, dt);
     }
 
-    if (a.settingsDirty) saveSettings(a.settings);
-    if (a.swapchain) xrDestroySwapchain(a.swapchain);
+    saveSettings(a.settings);
+    for (Swapchain* sc : {&a.screen, &a.glowSc, &a.menuSc})
+        if (sc->handle) xrDestroySwapchain(sc->handle);
     if (a.session) xrDestroySession(a.session);
     if (a.instance) xrDestroyInstance(a.instance);
     if (a.display != EGL_NO_DISPLAY) {
@@ -865,4 +1389,5 @@ void android_main(android_app* app) {
         if (a.surface != EGL_NO_SURFACE) eglDestroySurface(a.display, a.surface);
         eglTerminate(a.display);
     }
+    delete ap;
 }
