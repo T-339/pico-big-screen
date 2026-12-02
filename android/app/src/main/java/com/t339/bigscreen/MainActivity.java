@@ -149,7 +149,8 @@ public class MainActivity extends NativeActivity {
 
     private synchronized void tryOpen(UsbDevice device) {
         if (currentDevice != null || !isVideoDevice(device)) return;
-        if (!usbManager.hasPermission(device)) {
+        if (!usbManager.hasPermission(device)
+                || checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             // Permission pop-ups are invisible in VR: hop to the 2D setup window to ask.
             if (permissionPending) return;
             permissionPending = true;
@@ -194,6 +195,9 @@ public class MainActivity extends NativeActivity {
         String version = "?";
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) {}
         sb.append("Version ").append(version).append('\n');
+        sb.append("Camera permission: ")
+          .append(checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED ? "yes" : "NO")
+          .append('\n');
         sb.append("Audio permission: ")
           .append(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ? "yes" : "NO")
           .append('\n');

@@ -49,8 +49,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk BigScreen.apk
-          cp android/helper/build/outputs/apk/release/helper-release.apk BigScreenUsbHelper.apk
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest BigScreen.apk BigScreenUsbHelper.apk \
+          gh release create latest BigScreen.apk \
             --title "Big Screen (latest build)" \
             --notes "Built from ${GITHUB_SHA} (run ${GITHUB_RUN_NUMBER})"

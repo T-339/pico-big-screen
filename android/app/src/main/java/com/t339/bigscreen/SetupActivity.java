@@ -34,6 +34,7 @@ public class SetupActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean asking;
     private boolean launched;
+    private boolean askedRuntime;
     private Button allow;
     private long askedAt;
 
@@ -46,7 +47,7 @@ public class SetupActivity extends Activity {
                 if (ok) step();
                 else {
                     show("USB access was refused (" + ms + " ms after asking"
-                            + (ms < 400 ? ", so no pop-up was shown" : "") + ").\n\nOpen the \"Big Screen USB Helper\" app instead.");
+                            + (ms < 400 ? ", so no pop-up was shown" : "") + ").\n\nPress the button to try again.");
                     allow.setVisibility(android.view.View.VISIBLE);
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(i.getAction())) {
@@ -125,11 +126,18 @@ public class SetupActivity extends Activity {
     /** Works through what's needed, then starts the VR screen. */
     private void step() {
         if (launched) return;
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
-                && !getSharedPreferences("setup", MODE_PRIVATE).getBoolean("askedAudio", false)) {
-            getSharedPreferences("setup", MODE_PRIVATE).edit().putBoolean("askedAudio", true).apply();
-            show("Allow microphone access so the game's sound can play.\n(The capture card's audio counts as a microphone.)");
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+        // Camera: Android only lets apps with CAMERA open USB video devices (capture cards).
+        // Microphone: the card's HDMI audio is a USB microphone.
+        boolean cam = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+        boolean mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        if ((!cam || !mic) && !askedRuntime) {
+            askedRuntime = true;
+            show("Allow camera access (needed to read the capture card)\nand microphone access (for the game's sound).");
+            requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
+            return;
+        }
+        if (!cam) {
+            show("Camera permission is needed to read the capture card.\nAllow it in Settings > Apps > Big Screen > Permissions, then reopen.");
             return;
         }
         UsbDevice card = findCard();

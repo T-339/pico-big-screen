@@ -14,4 +14,3 @@ dependencyResolutionManagement {
 }
 rootProject.name = "PicoBigScreen"
 include ':app'
-include ':helper'
