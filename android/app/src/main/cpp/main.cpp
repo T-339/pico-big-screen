@@ -23,6 +23,9 @@
 #include <string>
 #include <vector>
 
+#include <mutex>
+
+#include "font.h"
 #include "uvc_source.h"
 
 #define LOG_TAG "BigScreen"
@@ -36,6 +39,17 @@
     } while (0)
 
 // ---------------------------------------------------------------- JNI from MainActivity
+
+static std::mutex g_javaTextMutex;
+static std::string g_javaText = "starting...";
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_t339_bigscreen_MainActivity_nativeSetStatusText(JNIEnv* env, jclass, jstring text) {
+    const char* c = env->GetStringUTFChars(text, nullptr);
+    std::lock_guard<std::mutex> l(g_javaTextMutex);
+    g_javaText = c;
+    env->ReleaseStringUTFChars(text, c);
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_t339_bigscreen_MainActivity_nativeUsbOpened(JNIEnv*, jclass, jint fd, jint vid, jint pid) {
@@ -122,7 +136,8 @@ precision highp int;
 uniform highp sampler2D uTex;
 uniform ivec2 uVideo;
 uniform ivec2 uTarget;
-uniform int uMode;        // 0 = video, 1 = solid colour
+uniform int uMode;        // 0 = video, 1 = solid colour, 2 = status text image
+uniform highp sampler2D uOverlay;
 uniform vec3 uColor;
 uniform int uLinearize;   // swapchain is sRGB: output linear values
 out vec4 outColor;
@@ -135,6 +150,9 @@ void main() {
     vec3 rgb;
     if (uMode == 1) {
         rgb = uColor;
+    } else if (uMode == 2) {
+        ivec2 p = ivec2(gl_FragCoord.xy);
+        rgb = texelFetch(uOverlay, ivec2(p.x, uTarget.y - 1 - p.y), 0).rgb;
     } else {
         ivec2 p = ivec2(gl_FragCoord.xy);
         int vx = p.x * uVideo.x / uTarget.x;
@@ -209,6 +227,9 @@ struct App {
     std::vector<uint8_t> frame;
     uint64_t frameSeq = 0;
     int drawnStatus = -1;
+    GLuint overlayTex = 0;
+    std::vector<uint8_t> overlay;
+    std::string drawnText;
 
     // Screen placement
     Settings settings;
@@ -348,6 +369,12 @@ bool initXr(App& a) {
     a.swapImages.assign(ic, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
     xrEnumerateSwapchainImages(a.swapchain, ic, &ic, (XrSwapchainImageBaseHeader*)a.swapImages.data());
 
+    glGenTextures(1, &a.overlayTex);
+    glBindTexture(GL_TEXTURE_2D, a.overlayTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, a.swapW, a.swapH);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
     // Controls
     xrStringToPath(a.instance, "/user/hand/right", &a.rightHand);
     xrStringToPath(a.instance, "/user/hand/left", &a.leftHand);
@@ -458,6 +485,51 @@ void handleInput(App& a, XrTime t, float dt) {
     }
 }
 
+// Software-renders the status screen (background + wrapped text) into a.overlay (RGBA, top-down).
+void renderStatusImage(App& a, const std::string& text, const uint8_t bg[3]) {
+    const int W = a.swapW, H = a.swapH, scale = 2, margin = 80;
+    const int cw = kGlyphW * scale, ch = kGlyphH * scale;
+    const int cols = (W - 2 * margin) / cw;
+    a.overlay.resize((size_t)W * H * 4);
+    for (size_t i = 0; i < a.overlay.size(); i += 4) {
+        a.overlay[i] = bg[0]; a.overlay[i + 1] = bg[1]; a.overlay[i + 2] = bg[2]; a.overlay[i + 3] = 255;
+    }
+    int col = 0, row = 0;
+    auto newline = [&] { col = 0; row++; };
+    for (char c : text) {
+        if (c == '\n') { newline(); continue; }
+        if (col >= cols) newline();
+        int y0 = margin + row * ch, x0 = margin + col * cw;
+        if (y0 + ch > H - margin) break;
+        if (c >= 32 && c < 127) {
+            const uint16_t* g = kFont[c - 32];
+            for (int gy = 0; gy < kGlyphH; gy++) {
+                for (int gx = 0; gx < kGlyphW; gx++) {
+                    if (!((g[gy] >> (15 - gx)) & 1)) continue;
+                    for (int sy = 0; sy < scale; sy++)
+                        for (int sx = 0; sx < scale; sx++) {
+                            size_t o = ((size_t)(y0 + gy * scale + sy) * W + (x0 + gx * scale + sx)) * 4;
+                            a.overlay[o] = a.overlay[o + 1] = a.overlay[o + 2] = 235;
+                        }
+                }
+            }
+        }
+        col++;
+    }
+    glBindTexture(GL_TEXTURE_2D, a.overlayTex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, a.overlay.data());
+}
+
+const char* statusName(int st) {
+    switch (st) {
+        case 0: return "waiting for capture card";
+        case 1: return "opening card";
+        case 2: return "streaming";
+        case 3: return "card has no usable video mode";
+        default: return "card error";
+    }
+}
+
 // Draws the newest video frame (or a status colour) into the swapchain if anything changed.
 void updateSwapchain(App& a) {
     int st = (int)uvcsrc::status();
@@ -483,7 +555,14 @@ void updateSwapchain(App& a) {
         }
     }
     bool showVideo = st == (int)uvcsrc::Status::Streaming && a.texW > 0;
-    if (!newFrame && a.swapHasImage && (showVideo || st == a.drawnStatus)) return;
+    std::string text;
+    if (!showVideo) {
+        std::string javaText;
+        { std::lock_guard<std::mutex> l(g_javaTextMutex); javaText = g_javaText; }
+        text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() +
+               "\n\nA / X = recenter   right stick = distance & size   left stick = curve";
+    }
+    if (!newFrame && a.swapHasImage && (showVideo || (st == a.drawnStatus && text == a.drawnText))) return;
 
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -506,15 +585,21 @@ void updateSwapchain(App& a) {
     glUniform2i(glGetUniformLocation(a.program, "uTarget"), a.swapW, a.swapH);
     glUniform1i(glGetUniformLocation(a.program, "uLinearize"), a.swapFormat == GL_SRGB8_ALPHA8 ? 1 : 0);
 
-    // Status colours: dark blue = plug in the capture card, dark red = card found but unusable.
-    float color[3] = {0.02f, 0.03f, 0.08f};
-    if (st == (int)uvcsrc::Status::NoFormat || st == (int)uvcsrc::Status::Failed) {
-        color[0] = 0.25f; color[1] = 0.02f; color[2] = 0.02f;
-    } else if (st == (int)uvcsrc::Status::Opening || (st == (int)uvcsrc::Status::Streaming && !showVideo)) {
-        color[0] = 0.05f; color[1] = 0.05f; color[2] = 0.05f;
+    if (!showVideo) {
+        // Status colours: dark blue = no card, grey = card found / waiting for video, dark red = problem.
+        uint8_t bg[3] = {10, 16, 40};
+        if (st == (int)uvcsrc::Status::NoFormat || st == (int)uvcsrc::Status::Failed) { bg[0] = 70; bg[1] = 8; bg[2] = 8; }
+        else if (st == (int)uvcsrc::Status::Opening || st == (int)uvcsrc::Status::Streaming) { bg[0] = bg[1] = bg[2] = 30; }
+        renderStatusImage(a, text, bg);
+        glBindFramebuffer(GL_FRAMEBUFFER, a.fbo);
+        glUseProgram(a.program);
+        glBindVertexArray(a.vao);
     }
-    glUniform1i(glGetUniformLocation(a.program, "uMode"), showVideo ? 0 : 1);
-    glUniform3f(glGetUniformLocation(a.program, "uColor"), color[0], color[1], color[2]);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, a.overlayTex);
+    glUniform1i(glGetUniformLocation(a.program, "uOverlay"), 1);
+    glActiveTexture(GL_TEXTURE0);
+    glUniform1i(glGetUniformLocation(a.program, "uMode"), showVideo ? 0 : 2);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
@@ -522,6 +607,7 @@ void updateSwapchain(App& a) {
     xrReleaseSwapchainImage(a.swapchain, &ri);
     a.swapHasImage = true;
     a.drawnStatus = st;
+    a.drawnText = text;
 }
 
 void renderFrame(App& a, float dt) {

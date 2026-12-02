@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // Reads YUY2 video from a USB capture card via libusb + libuvc.
@@ -17,6 +18,7 @@ enum class Status : int {
 void open(int fd);
 void close();
 Status status();
+std::string lastMessage();   // human-readable detail for the on-screen status
 
 // If a newer frame than `lastSeq` exists, copies it into `out` (YUY2, width*height*2 bytes)
 // and returns true.

@@ -14,6 +14,9 @@ import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 /**
@@ -29,12 +32,25 @@ public class MainActivity extends NativeActivity {
 
     private static native void nativeUsbOpened(int fd, int vendorId, int productId);
     private static native void nativeUsbClosed();
+    private static native void nativeSetStatusText(String text);
 
     private UsbManager usbManager;
     private UsbDevice currentDevice;
     private UsbDeviceConnection connection;
     private final AudioPassthrough audio = new AudioPassthrough(this);
     private boolean permissionPending;
+    private long permissionAskedAt;
+    private String usbState = "waiting for a capture card";
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            // Permission pop-ups can be invisible in VR: re-ask every 15 s and keep the status fresh.
+            if (permissionPending && SystemClock.uptimeMillis() - permissionAskedAt > 15000) permissionPending = false;
+            scanDevices();
+            updateStatus();
+            handler.postDelayed(this, 2000);
+        }
+    };
 
     private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
@@ -45,7 +61,8 @@ public class MainActivity extends NativeActivity {
                 if (device != null && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
                     tryOpen(device);
                 } else {
-                    Log.w(TAG, "USB permission denied");
+                    usbState = "USB permission was DENIED (replug the card to be asked again)";
+                    updateStatus();
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                 if (device != null) tryOpen(device);
@@ -75,6 +92,7 @@ public class MainActivity extends NativeActivity {
 
         handleIntent(getIntent());
         scanDevices();
+        handler.post(tick);
     }
 
     @Override
@@ -104,6 +122,7 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        handler.removeCallbacks(tick);
         try { unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
         closeDevice();
         super.onDestroy();
@@ -137,16 +156,21 @@ public class MainActivity extends NativeActivity {
         if (!usbManager.hasPermission(device)) {
             if (permissionPending) return;
             permissionPending = true;
+            permissionAskedAt = SystemClock.uptimeMillis();
+            usbState = "asked Android for USB permission for " + describe(device) + " - waiting for answer";
+            updateStatus();
             int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
             Intent i = new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName());
             usbManager.requestPermission(device, PendingIntent.getBroadcast(this, 0, i, flags));
             return;
         }
         UsbDeviceConnection conn = usbManager.openDevice(device);
-        if (conn == null) { Log.e(TAG, "openDevice failed"); return; }
+        if (conn == null) { usbState = "openDevice failed for " + describe(device); updateStatus(); return; }
         connection = conn;
         currentDevice = device;
         Log.i(TAG, "Opened " + device.getProductName() + " fd=" + conn.getFileDescriptor());
+        usbState = "opened " + describe(device);
+        updateStatus();
         nativeUsbOpened(conn.getFileDescriptor(), device.getVendorId(), device.getProductId());
         audio.start();
     }
@@ -158,5 +182,35 @@ public class MainActivity extends NativeActivity {
         if (connection != null) connection.close();
         connection = null;
         currentDevice = null;
+        usbState = "capture card unplugged";
+        updateStatus();
+    }
+
+    private static String describe(UsbDevice d) {
+        String name = d.getProductName();
+        return String.format("%04x:%04x %s", d.getVendorId(), d.getProductId(), name == null ? "" : name);
+    }
+
+    private void updateStatus() {
+        StringBuilder sb = new StringBuilder();
+        String version = "?";
+        try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception ignored) {}
+        sb.append("Version ").append(version).append('\n');
+        sb.append("Audio permission: ")
+          .append(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ? "yes" : "NO")
+          .append('\n');
+        java.util.Collection<UsbDevice> devices = usbManager == null ? java.util.Collections.<UsbDevice>emptyList()
+                : usbManager.getDeviceList().values();
+        sb.append("USB devices seen: ").append(devices.size()).append('\n');
+        for (UsbDevice d : devices) {
+            StringBuilder classes = new StringBuilder();
+            for (int i = 0; i < d.getInterfaceCount(); i++) classes.append(d.getInterface(i).getInterfaceClass()).append(' ');
+            sb.append("  ").append(describe(d))
+              .append(" | video: ").append(isVideoDevice(d) ? "yes" : "no")
+              .append(" | permission: ").append(usbManager.hasPermission(d) ? "yes" : "no")
+              .append(" | classes: ").append(classes.toString().trim()).append('\n');
+        }
+        sb.append("USB: ").append(usbState).append('\n');
+        nativeSetStatusText(sb.toString());
     }
 }

@@ -18,6 +18,9 @@ namespace {
 
 std::mutex g_apiMutex;        // serialises open/close
 std::atomic<int> g_status{(int)Status::NoDevice};
+std::mutex g_msgMutex;
+std::string g_msg = "no card opened yet";
+void setMsg(const std::string& m) { std::lock_guard<std::mutex> l(g_msgMutex); g_msg = m; LOGI("%s", m.c_str()); }
 
 libusb_context* g_usb = nullptr;
 uvc_context_t* g_uvc = nullptr;
@@ -82,33 +85,46 @@ void open(int fd) {
     // Android apps can't enumerate /dev/bus/usb; we only use the fd we were given.
     libusb_set_option(nullptr, LIBUSB_OPTION_NO_DEVICE_DISCOVERY);
     int r = libusb_init(&g_usb);
-    if (r != 0) { LOGE("libusb_init: %d", r); g_status = (int)Status::Failed; return; }
+    if (r != 0) { setMsg("libusb_init failed: " + std::to_string(r)); g_status = (int)Status::Failed; return; }
 
     g_eventsRunning = true;
     g_eventThread = std::thread(eventLoop);
 
     uvc_error_t res = uvc_init(&g_uvc, g_usb);
-    if (res < 0) { LOGE("uvc_init: %s", uvc_strerror(res)); shutdownLocked(); g_status = (int)Status::Failed; return; }
+    if (res < 0) { setMsg(std::string("uvc_init failed: ") + uvc_strerror(res)); shutdownLocked(); g_status = (int)Status::Failed; return; }
 
     res = uvc_wrap(fd, g_uvc, &g_devh);
-    if (res < 0) { LOGE("uvc_wrap: %s", uvc_strerror(res)); g_devh = nullptr; shutdownLocked(); g_status = (int)Status::Failed; return; }
+    if (res < 0) { setMsg(std::string("uvc_wrap failed: ") + uvc_strerror(res)); g_devh = nullptr; shutdownLocked(); g_status = (int)Status::Failed; return; }
+
+    // List what the card offers, for the status screen.
+    std::string offers;
+    for (const uvc_format_desc_t* f = uvc_get_format_descs(g_devh); f; f = f->next) {
+        offers += f->bDescriptorSubtype == UVC_VS_FORMAT_MJPEG ? " MJPEG" :
+                  f->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED ? " " + std::string((const char*)f->fourccFormat, 4) : " other";
+        for (const uvc_frame_desc_t* fr = f->frame_descs; fr; fr = fr->next) {
+            if (fr->wWidth >= 1280) offers += " " + std::to_string(fr->wWidth) + "x" + std::to_string(fr->wHeight);
+        }
+        offers += ";";
+    }
+    setMsg("card offers:" + offers);
 
     uvc_stream_ctrl_t ctrl;
     const Mode* chosen = nullptr;
+    std::string lastErr;
     for (const Mode& m : kModes) {
         if (uvc_get_stream_ctrl_format_size(g_devh, &ctrl, UVC_FRAME_FORMAT_YUYV, m.w, m.h, m.fps) == UVC_SUCCESS) {
             res = uvc_start_streaming(g_devh, &ctrl, frameCallback, nullptr, 0);
             if (res == UVC_SUCCESS) { chosen = &m; break; }
-            LOGE("start %dx%d@%d failed: %s", m.w, m.h, m.fps, uvc_strerror(res));
+            lastErr = std::to_string(m.w) + "x" + std::to_string(m.h) + "@" + std::to_string(m.fps) + " " + uvc_strerror(res);
         }
     }
     if (!chosen) {
-        LOGE("No usable YUY2 mode");
+        setMsg("no usable YUY2 mode. last error: " + lastErr + " | offers:" + offers);
         shutdownLocked();
         g_status = (int)Status::NoFormat;
         return;
     }
-    LOGI("Streaming YUY2 %dx%d@%d", chosen->w, chosen->h, chosen->fps);
+    setMsg("streaming YUY2 " + std::to_string(chosen->w) + "x" + std::to_string(chosen->h) + "@" + std::to_string(chosen->fps));
     g_status = (int)Status::Streaming;
 }
 
@@ -116,9 +132,12 @@ void close() {
     std::lock_guard<std::mutex> lock(g_apiMutex);
     shutdownLocked();
     g_status = (int)Status::NoDevice;
+    setMsg("card closed");
 }
 
 Status status() { return (Status)g_status.load(); }
+
+std::string lastMessage() { std::lock_guard<std::mutex> l(g_msgMutex); return g_msg; }
 
 bool latestFrame(uint64_t& lastSeq, std::vector<uint8_t>& out, int& width, int& height) {
     std::lock_guard<std::mutex> lock(g_frameMutex);
