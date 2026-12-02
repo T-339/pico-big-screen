@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<!-- Shares a user ID with the USB helper app so a USB permission granted to the helper also covers Big Screen. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sharedUserId="com.t339.bigscreen.shared">
 
     <uses-feature android:name="android.hardware.usb.host" android:required="true" />
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />

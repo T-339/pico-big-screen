@@ -46,7 +46,7 @@ public class SetupActivity extends Activity {
                 if (ok) step();
                 else {
                     show("USB access was refused (" + ms + " ms after asking"
-                            + (ms < 400 ? ", so no pop-up was shown" : "") + ").\n\nPress the button to try again.");
+                            + (ms < 400 ? ", so no pop-up was shown" : "") + ").\n\nOpen the \"Big Screen USB Helper\" app instead.");
                     allow.setVisibility(android.view.View.VISIBLE);
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(i.getAction())) {
