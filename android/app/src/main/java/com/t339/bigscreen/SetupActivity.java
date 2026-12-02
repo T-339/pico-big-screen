@@ -15,7 +15,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
+import android.widget.Button;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
@@ -31,14 +34,21 @@ public class SetupActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean asking;
     private boolean launched;
+    private Button allow;
+    private long askedAt;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             if (ACTION_USB_PERMISSION.equals(i.getAction())) {
                 asking = false;
                 boolean ok = i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                long ms = SystemClock.uptimeMillis() - askedAt;
                 if (ok) step();
-                else show("USB access was refused.\n\nUnplug the capture card and plug it back in to be asked again.");
+                else {
+                    show("USB access was refused (" + ms + " ms after asking"
+                            + (ms < 400 ? ", so no pop-up was shown" : "") + ").\n\nPress the button to try again.");
+                    allow.setVisibility(android.view.View.VISIBLE);
+                }
             } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(i.getAction())) {
                 step();
             }
@@ -54,8 +64,27 @@ public class SetupActivity extends Activity {
         text.setTextColor(Color.WHITE);
         text.setBackgroundColor(Color.rgb(10, 16, 40));
         text.setGravity(Gravity.CENTER);
-        text.setPadding(60, 60, 60, 60);
-        setContentView(text);
+        text.setPadding(60, 60, 60, 30);
+
+        allow = new Button(this);
+        allow.setText("Allow USB access");
+        allow.setTextSize(24);
+        allow.setVisibility(android.view.View.GONE);
+        allow.setOnClickListener(v -> askUsb());
+
+        Button start = new Button(this);
+        start.setText("Start screen anyway");
+        start.setTextSize(20);
+        start.setOnClickListener(v -> launchVr());
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER);
+        col.setBackgroundColor(Color.rgb(10, 16, 40));
+        col.addView(text);
+        col.addView(allow);
+        col.addView(start);
+        setContentView(col);
 
         IntentFilter f = new IntentFilter(ACTION_USB_PERMISSION);
         f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
@@ -110,16 +139,26 @@ public class SetupActivity extends Activity {
             return;
         }
         if (!usb.hasPermission(card)) {
-            if (asking) return;
-            asking = true;
-            show("Allow Big Screen to use the capture card.\nTick \"always\" if offered.");
-            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
-            Intent i = new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName());
-            usb.requestPermission(card, PendingIntent.getBroadcast(this, 0, i, flags));
+            if (!asking) {
+                show("Big Screen needs permission to use the capture card.\nPress the button, then allow it (tick \"always\" if offered).");
+                allow.setVisibility(android.view.View.VISIBLE);
+            }
             return;
         }
         show("Capture card ready. Starting...");
         launchVr();
+    }
+
+    private void askUsb() {
+        UsbDevice card = findCard();
+        if (card == null) { show("No capture card found. Plug it in."); return; }
+        if (usb.hasPermission(card)) { step(); return; }
+        asking = true;
+        askedAt = SystemClock.uptimeMillis();
+        show("Asking Android for access to " + card.getProductName() + "...");
+        int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+        Intent i = new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName());
+        usb.requestPermission(card, PendingIntent.getBroadcast(this, 0, i, flags));
     }
 
     private void launchVr() {
