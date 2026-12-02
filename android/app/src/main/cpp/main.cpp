@@ -218,6 +218,10 @@ struct App {
     XrAction rightStick = XR_NULL_HANDLE;
     XrAction leftStick = XR_NULL_HANDLE;
     XrAction recenter = XR_NULL_HANDLE;
+    XrAction info = XR_NULL_HANDLE;
+    bool hasRefreshExt = false;
+    float refreshRate = 0;
+    std::string refreshRates;
     XrPath rightHand = XR_NULL_PATH, leftHand = XR_NULL_PATH;
 
     // GL
@@ -238,6 +242,13 @@ struct App {
     bool settingsDirty = false;
     float idleTime = 0;
     bool recenterWasDown = false;
+    bool infoWasDown = false;
+    bool showInfo = false;
+    // measured rates for the info screen
+    float statTimer = 0;
+    uint64_t statCardFrames = 0;
+    int statUploads = 0, statDisplayFrames = 0;
+    float cardFps = 0, uploadFps = 0, displayFps = 0;
 };
 
 // ---------------------------------------------------------------- EGL
@@ -298,6 +309,8 @@ bool initXr(App& a) {
     a.hasCylinder = hasExt(exts, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
     if (a.hasCylinder) enable.push_back(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
     a.hasPicoControllers = hasExt(exts, "XR_BD_controller_interaction");
+    a.hasRefreshExt = hasExt(exts, "XR_FB_display_refresh_rate");
+    if (a.hasRefreshExt) enable.push_back("XR_FB_display_refresh_rate");
     if (a.hasPicoControllers) enable.push_back("XR_BD_controller_interaction");
 
     XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
@@ -393,6 +406,7 @@ bool initXr(App& a) {
     makeAction(a.rightStick, "right_stick", XR_ACTION_TYPE_VECTOR2F_INPUT);
     makeAction(a.leftStick, "left_stick", XR_ACTION_TYPE_VECTOR2F_INPUT);
     makeAction(a.recenter, "recenter", XR_ACTION_TYPE_BOOLEAN_INPUT);
+    makeAction(a.info, "info", XR_ACTION_TYPE_BOOLEAN_INPUT);
 
     auto path = [&](const char* s) { XrPath p; xrStringToPath(a.instance, s, &p); return p; };
     auto suggest = [&](const char* profile, std::vector<XrActionSuggestedBinding> b) {
@@ -408,6 +422,8 @@ bool initXr(App& a) {
         {a.leftStick, path("/user/hand/left/input/thumbstick")},
         {a.recenter, path("/user/hand/right/input/a/click")},
         {a.recenter, path("/user/hand/left/input/x/click")},
+        {a.info, path("/user/hand/right/input/b/click")},
+        {a.info, path("/user/hand/left/input/y/click")},
     };
     if (a.hasPicoControllers) suggest("/interaction_profiles/bytedance/pico_neo3_controller", full);
     suggest("/interaction_profiles/oculus/touch_controller", full);
@@ -418,6 +434,30 @@ bool initXr(App& a) {
     att.countActionSets = 1;
     att.actionSets = &a.actionSet;
     XR_CHECK(xrAttachSessionActionSets(a.session, &att));
+
+    // 60 fps video looks smoothest at a refresh rate that's a multiple of 60 (120 Hz); otherwise the highest.
+    if (a.hasRefreshExt) {
+        PFN_xrEnumerateDisplayRefreshRatesFB enumRates = nullptr;
+        PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
+        xrGetInstanceProcAddr(a.instance, "xrEnumerateDisplayRefreshRatesFB", (PFN_xrVoidFunction*)&enumRates);
+        xrGetInstanceProcAddr(a.instance, "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction*)&requestRate);
+        if (enumRates && requestRate) {
+            uint32_t n = 0;
+            enumRates(a.session, 0, &n, nullptr);
+            std::vector<float> rates(n);
+            enumRates(a.session, n, &n, rates.data());
+            float best = 0, best60 = 0;
+            for (float r : rates) {
+                char buf[16];
+                snprintf(buf, sizeof buf, "%.0f ", r);
+                a.refreshRates += buf;
+                best = std::max(best, r);
+                if (std::fabs(std::fmod(r, 60.0f)) < 0.5f) best60 = std::max(best60, r);
+            }
+            float want = best60 > 0 ? best60 : best;
+            if (want > 0 && XR_SUCCEEDED(requestRate(a.session, want))) a.refreshRate = want;
+        }
+    }
 
     LOGI("OpenXR ready. cylinder=%d pico_controllers=%d format=0x%llx", a.hasCylinder, a.hasPicoControllers,
          (long long)a.swapFormat);
@@ -470,6 +510,13 @@ void handleInput(App& a, XrTime t, float dt) {
     bool down = b.isActive && b.currentState;
     if (down && !a.recenterWasDown) doRecenter(a, t);
     a.recenterWasDown = down;
+
+    gi.action = a.info;
+    XrActionStateBoolean ib{XR_TYPE_ACTION_STATE_BOOLEAN};
+    xrGetActionStateBoolean(a.session, &gi, &ib);
+    bool idown = ib.isActive && ib.currentState;
+    if (idown && !a.infoWasDown) a.showInfo = !a.showInfo;
+    a.infoWasDown = idown;
 
     float ry = deadzone(r.y), rx = deadzone(r.x), ly = deadzone(l.y);
     Settings& s = a.settings;
@@ -552,15 +599,22 @@ void updateSwapchain(App& a) {
                 a.texH = h;
             }
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w / 2, h, GL_RGBA, GL_UNSIGNED_BYTE, a.frame.data());
+            a.statUploads++;
         }
     }
-    bool showVideo = st == (int)uvcsrc::Status::Streaming && a.texW > 0;
+    bool showVideo = st == (int)uvcsrc::Status::Streaming && a.texW > 0 && !a.showInfo;
     std::string text;
     if (!showVideo) {
         std::string javaText;
         { std::lock_guard<std::mutex> l(g_javaTextMutex); javaText = g_javaText; }
-        text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() +
-               "\n\nA / X = recenter   right stick = distance & size   left stick = curve";
+        char stats[256];
+        snprintf(stats, sizeof stats,
+                 "\nFrames from card: %.1f/s   shown: %.1f/s\nHeadset: %.1f fps, refresh %s (available: %s)",
+                 a.cardFps, a.uploadFps, a.displayFps,
+                 a.refreshRate > 0 ? (std::to_string((int)a.refreshRate) + " Hz").c_str() : "default",
+                 a.refreshRates.empty() ? "unknown" : a.refreshRates.c_str());
+        text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() + stats +
+               "\n\nA / X = recenter   B / Y = this info on/off\nright stick = distance & size   left stick = curve";
     }
     if (!newFrame && a.swapHasImage && (showVideo || (st == a.drawnStatus && text == a.drawnText))) return;
 
@@ -619,6 +673,19 @@ void renderFrame(App& a, float dt) {
 
     if (a.state == XR_SESSION_STATE_FOCUSED) handleInput(a, fs.predictedDisplayTime, dt);
     if (!a.anchored) doRecenter(a, fs.predictedDisplayTime);
+
+    a.statDisplayFrames++;
+    a.statTimer += dt;
+    if (a.statTimer >= 1.0f) {
+        uint64_t cf = uvcsrc::framesReceived();
+        a.cardFps = (cf - a.statCardFrames) / a.statTimer;
+        a.uploadFps = a.statUploads / a.statTimer;
+        a.displayFps = a.statDisplayFrames / a.statTimer;
+        a.statCardFrames = cf;
+        a.statUploads = 0;
+        a.statDisplayFrames = 0;
+        a.statTimer = 0;
+    }
 
     updateSwapchain(a);
 

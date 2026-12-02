@@ -137,6 +137,8 @@ void close() {
 
 Status status() { return (Status)g_status.load(); }
 
+uint64_t framesReceived() { std::lock_guard<std::mutex> lock(g_frameMutex); return g_seq; }
+
 std::string lastMessage() { std::lock_guard<std::mutex> l(g_msgMutex); return g_msg; }
 
 bool latestFrame(uint64_t& lastSeq, std::vector<uint8_t>& out, int& width, int& height) {
