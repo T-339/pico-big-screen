@@ -1,0 +1,134 @@
+package com.t339.bigscreen;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.widget.TextView;
+
+/**
+ * Ordinary 2D window shown before the VR screen. Android's permission pop-ups (USB access,
+ * microphone for the HDMI audio) don't appear inside VR apps on the Pico, so we ask here,
+ * where they're visible, then hand over to the VR activity.
+ */
+public class SetupActivity extends Activity {
+    private static final String ACTION_USB_PERMISSION = "com.t339.bigscreen.SETUP_USB_PERMISSION";
+
+    private UsbManager usb;
+    private TextView text;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean asking;
+    private boolean launched;
+
+    private final BroadcastReceiver receiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            if (ACTION_USB_PERMISSION.equals(i.getAction())) {
+                asking = false;
+                boolean ok = i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                if (ok) step();
+                else show("USB access was refused.\n\nUnplug the capture card and plug it back in to be asked again.");
+            } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(i.getAction())) {
+                step();
+            }
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        usb = (UsbManager) getSystemService(USB_SERVICE);
+        text = new TextView(this);
+        text.setTextSize(26);
+        text.setTextColor(Color.WHITE);
+        text.setBackgroundColor(Color.rgb(10, 16, 40));
+        text.setGravity(Gravity.CENTER);
+        text.setPadding(60, 60, 60, 60);
+        setContentView(text);
+
+        IntentFilter f = new IntentFilter(ACTION_USB_PERMISSION);
+        f.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        registerReceiver(receiver, f);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        launched = false;
+        step();
+    }
+
+    @Override
+    protected void onDestroy() {
+        try { unregisterReceiver(receiver); } catch (Exception ignored) {}
+        super.onDestroy();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+        super.onRequestPermissionsResult(code, p, r);
+        step();
+    }
+
+    private void show(String s) { text.setText("Big Screen\n\n" + s); }
+
+    private UsbDevice findCard() {
+        for (UsbDevice d : usb.getDeviceList().values()) {
+            if (d.getDeviceClass() == 14) return d;
+            for (int i = 0; i < d.getInterfaceCount(); i++) {
+                if (d.getInterface(i).getInterfaceClass() == 14) return d;
+            }
+        }
+        return null;
+    }
+
+    /** Works through what's needed, then starts the VR screen. */
+    private void step() {
+        if (launched) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                && !getSharedPreferences("setup", MODE_PRIVATE).getBoolean("askedAudio", false)) {
+            getSharedPreferences("setup", MODE_PRIVATE).edit().putBoolean("askedAudio", true).apply();
+            show("Allow microphone access so the game's sound can play.\n(The capture card's audio counts as a microphone.)");
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+            return;
+        }
+        UsbDevice card = findCard();
+        if (card == null) {
+            show("No capture card found.\n\nPlug it into the headset. Starting the screen anyway...");
+            handler.postDelayed(this::launchVr, 2500);
+            return;
+        }
+        if (!usb.hasPermission(card)) {
+            if (asking) return;
+            asking = true;
+            show("Allow Big Screen to use the capture card.\nTick \"always\" if offered.");
+            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+            Intent i = new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName());
+            usb.requestPermission(card, PendingIntent.getBroadcast(this, 0, i, flags));
+            return;
+        }
+        show("Capture card ready. Starting...");
+        launchVr();
+    }
+
+    private void launchVr() {
+        if (launched || isFinishing()) return;
+        launched = true;
+        handler.removeCallbacksAndMessages(null);
+        Intent vr = new Intent(this, MainActivity.class);
+        vr.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+        startActivity(vr);
+        finish();
+    }
+}

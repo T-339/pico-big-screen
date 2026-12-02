@@ -86,10 +86,6 @@ public class MainActivity extends NativeActivity {
         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
         registerReceiver(usbReceiver, filter);
 
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
-        }
-
         handleIntent(getIntent());
         scanDevices();
         handler.post(tick);
@@ -154,14 +150,16 @@ public class MainActivity extends NativeActivity {
     private synchronized void tryOpen(UsbDevice device) {
         if (currentDevice != null || !isVideoDevice(device)) return;
         if (!usbManager.hasPermission(device)) {
+            // Permission pop-ups are invisible in VR: hop to the 2D setup window to ask.
             if (permissionPending) return;
             permissionPending = true;
             permissionAskedAt = SystemClock.uptimeMillis();
-            usbState = "asked Android for USB permission for " + describe(device) + " - waiting for answer";
+            usbState = "no USB permission yet: opening the setup window to ask";
             updateStatus();
-            int flags = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
-            Intent i = new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName());
-            usbManager.requestPermission(device, PendingIntent.getBroadcast(this, 0, i, flags));
+            Intent setup = new Intent(this, SetupActivity.class);
+            setup.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(setup);
+            finish();
             return;
         }
         UsbDeviceConnection conn = usbManager.openDevice(device);

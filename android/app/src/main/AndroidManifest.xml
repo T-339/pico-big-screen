@@ -22,11 +22,31 @@
         android:hasCode="true"
         android:allowBackup="false">
 
-        <meta-data android:name="pvr.app.type" android:value="vr" />
+        <!-- 2D window that asks for USB + microphone permission (those pop-ups don't show inside VR apps) -->
+        <activity
+            android:name=".SetupActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Plugging in a capture card offers to open Big Screen; ticking "always" grants USB access. -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/device_filter" />
+        </activity>
 
+        <!-- The VR screen itself (OpenXR) -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:process=":vr"
+            android:taskAffinity="com.t339.bigscreen.vr"
             android:launchMode="singleTask"
             android:screenOrientation="landscape"
             android:resizeableActivity="false"
@@ -36,17 +56,9 @@
 
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+                <category android:name="com.picovr.intent.category.VR" />
             </intent-filter>
-
-            <!-- Plugging in a capture card offers to open Big Screen; ticking "always" grants USB access. -->
-            <intent-filter>
-                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
-            </intent-filter>
-            <meta-data
-                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
-                android:resource="@xml/device_filter" />
         </activity>
     </application>
 </manifest>
