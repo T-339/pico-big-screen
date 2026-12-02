@@ -41,9 +41,18 @@ target_link_libraries(uvc PUBLIC usb1.0 log)
 add_library(native_app_glue STATIC ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
 target_include_directories(native_app_glue PUBLIC ${ANDROID_NDK}/sources/android/native_app_glue)
 
+# libjpeg-turbo, prebuilt by build_jpeg.sh
+if(NOT EXISTS ${TP}/ljt-install/lib/libturbojpeg.a)
+    message(FATAL_ERROR "libjpeg-turbo missing: run android/app/src/main/cpp/build_jpeg.sh first")
+endif()
+add_library(turbojpeg STATIC IMPORTED)
+set_target_properties(turbojpeg PROPERTIES
+    IMPORTED_LOCATION ${TP}/ljt-install/lib/libturbojpeg.a
+    INTERFACE_INCLUDE_DIRECTORIES ${TP}/ljt-install/include)
+
 find_package(OpenXR REQUIRED CONFIG)
 
 add_library(bigscreen SHARED main.cpp uvc_source.cpp)
 set_target_properties(bigscreen PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_link_libraries(bigscreen native_app_glue uvc OpenXR::openxr_loader EGL GLESv3 android log)
+target_link_libraries(bigscreen native_app_glue uvc turbojpeg OpenXR::openxr_loader EGL GLESv3 android log)
 target_link_options(bigscreen PRIVATE -u ANativeActivity_onCreate)

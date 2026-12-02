@@ -38,6 +38,9 @@ jobs:
       - name: Fetch libusb + libuvc
         run: bash android/app/src/main/cpp/fetch_deps.sh
 
+      - name: Build libjpeg-turbo (MJPEG decoding)
+        run: bash android/app/src/main/cpp/build_jpeg.sh
+
       - name: Build
         working-directory: android
         env:

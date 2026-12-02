@@ -134,6 +134,11 @@ const char* kFS = R"(#version 300 es
 precision highp float;
 precision highp int;
 uniform highp sampler2D uTex;
+uniform highp sampler2D uY;
+uniform highp sampler2D uU;
+uniform highp sampler2D uV;
+uniform int uPlanar;      // 1 = decoded MJPEG: Y, U, V planes, full-range BT.601
+uniform ivec2 uChroma;    // chroma plane size
 uniform ivec2 uVideo;
 uniform ivec2 uTarget;
 uniform int uMode;        // 0 = video, 1 = solid colour, 2 = status text image
@@ -157,15 +162,23 @@ void main() {
         ivec2 p = ivec2(gl_FragCoord.xy);
         int vx = p.x * uVideo.x / uTarget.x;
         int vy = (uTarget.y - 1 - p.y) * uVideo.y / uTarget.y;   // video rows go top-down
-        vec4 t = texelFetch(uTex, ivec2(vx >> 1, vy), 0);
-        float y = ((vx & 1) == 0) ? t.r : t.b;
-        float u = t.g - 0.5;
-        float v = t.a - 0.5;
-        // HDMI video: BT.709, limited range
-        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        u *= 255.0 / 224.0;
-        v *= 255.0 / 224.0;
-        rgb = vec3(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u);
+        if (uPlanar == 1) {
+            float y = texelFetch(uY, ivec2(vx, vy), 0).r;
+            ivec2 c = ivec2(vx * uChroma.x / uVideo.x, vy * uChroma.y / uVideo.y);
+            float u = texelFetch(uU, c, 0).r - 0.5;
+            float v = texelFetch(uV, c, 0).r - 0.5;
+            rgb = vec3(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
+        } else {
+            vec4 t = texelFetch(uTex, ivec2(vx >> 1, vy), 0);
+            float y = ((vx & 1) == 0) ? t.r : t.b;
+            float u = t.g - 0.5;
+            float v = t.a - 0.5;
+            // HDMI video: BT.709, limited range
+            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            u *= 255.0 / 224.0;
+            v *= 255.0 / 224.0;
+            rgb = vec3(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u);
+        }
         rgb = clamp(rgb, 0.0, 1.0);
     }
     outColor = vec4(uLinearize == 1 ? toLinear(rgb) : rgb, 1.0);
@@ -228,7 +241,10 @@ struct App {
     GLuint program = 0, fbo = 0, videoTex = 0, vao = 0;
     int texW = 0, texH = 0;
     int videoW = 1920, videoH = 1080;
-    std::vector<uint8_t> frame;
+    uvcsrc::Frame frame;
+    bool haveVideo = false, planar = false;
+    GLuint planeTex[3] = {0, 0, 0};
+    int planeW = 0, planeH = 0, chromaW = 0, chromaH = 0;
     uint64_t frameSeq = 0;
     int drawnStatus = -1;
     GLuint overlayTex = 0;
@@ -582,35 +598,59 @@ void updateSwapchain(App& a) {
     int st = (int)uvcsrc::status();
     bool newFrame = false;
     if (st == (int)uvcsrc::Status::Streaming) {
-        int w, h;
-        newFrame = uvcsrc::latestFrame(a.frameSeq, a.frame, w, h);
+        newFrame = uvcsrc::latestFrame(a.frameSeq, a.frame);
         if (newFrame) {
+            const uvcsrc::Frame& f = a.frame;
+            int w = f.width, h = f.height;
             a.videoW = w;
             a.videoH = h;
-            glBindTexture(GL_TEXTURE_2D, a.videoTex);
-            if (a.texW != w / 2 || a.texH != h) {
-                glDeleteTextures(1, &a.videoTex);
-                glGenTextures(1, &a.videoTex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            if (f.format == uvcsrc::Format::YUY2) {
                 glBindTexture(GL_TEXTURE_2D, a.videoTex);
-                glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w / 2, h);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                a.texW = w / 2;
-                a.texH = h;
+                if (a.texW != w / 2 || a.texH != h) {
+                    glDeleteTextures(1, &a.videoTex);
+                    glGenTextures(1, &a.videoTex);
+                    glBindTexture(GL_TEXTURE_2D, a.videoTex);
+                    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w / 2, h);
+                    a.texW = w / 2;
+                    a.texH = h;
+                }
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w / 2, h, GL_RGBA, GL_UNSIGNED_BYTE, f.data.data());
+                a.planar = false;
+            } else {
+                if (a.planeW != w || a.planeH != h || a.chromaW != f.chromaW || a.chromaH != f.chromaH) {
+                    glDeleteTextures(3, a.planeTex);
+                    glGenTextures(3, a.planeTex);
+                    for (int i = 0; i < 3; i++) {
+                        glBindTexture(GL_TEXTURE_2D, a.planeTex[i]);
+                        glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, i == 0 ? w : f.chromaW, i == 0 ? h : f.chromaH);
+                    }
+                    a.planeW = w; a.planeH = h; a.chromaW = f.chromaW; a.chromaH = f.chromaH;
+                }
+                size_t ySize = (size_t)w * h, cSize = (size_t)f.chromaW * f.chromaH;
+                glBindTexture(GL_TEXTURE_2D, a.planeTex[0]);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, f.data.data());
+                glBindTexture(GL_TEXTURE_2D, a.planeTex[1]);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.chromaW, f.chromaH, GL_RED, GL_UNSIGNED_BYTE, f.data.data() + ySize);
+                glBindTexture(GL_TEXTURE_2D, a.planeTex[2]);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.chromaW, f.chromaH, GL_RED, GL_UNSIGNED_BYTE,
+                                f.data.data() + ySize + cSize);
+                a.planar = true;
             }
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w / 2, h, GL_RGBA, GL_UNSIGNED_BYTE, a.frame.data());
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            a.haveVideo = true;
             a.statUploads++;
         }
     }
-    bool showVideo = st == (int)uvcsrc::Status::Streaming && a.texW > 0 && !a.showInfo;
+    bool showVideo = st == (int)uvcsrc::Status::Streaming && a.haveVideo && !a.showInfo;
     std::string text;
     if (!showVideo) {
         std::string javaText;
         { std::lock_guard<std::mutex> l(g_javaTextMutex); javaText = g_javaText; }
-        char stats[256];
+        char stats[320];
         snprintf(stats, sizeof stats,
-                 "\nFrames from card: %.1f/s   shown: %.1f/s\nHeadset: %.1f fps, refresh %s (available: %s)",
-                 a.cardFps, a.uploadFps, a.displayFps,
+                 "\nFrames from card: %.1f/s   shown: %.1f/s   decode: %.1f ms\nHeadset: %.1f fps, refresh %s (available: %s)",
+                 a.cardFps, a.uploadFps, uvcsrc::decodeMs(), a.displayFps,
                  a.refreshRate > 0 ? (std::to_string((int)a.refreshRate) + " Hz").c_str() : "default",
                  a.refreshRates.empty() ? "unknown" : a.refreshRates.c_str());
         text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() + stats +
@@ -652,6 +692,14 @@ void updateSwapchain(App& a) {
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, a.overlayTex);
     glUniform1i(glGetUniformLocation(a.program, "uOverlay"), 1);
+    const char* planeNames[3] = {"uY", "uU", "uV"};
+    for (int i = 0; i < 3; i++) {
+        glActiveTexture(GL_TEXTURE2 + i);
+        glBindTexture(GL_TEXTURE_2D, a.planeTex[i]);
+        glUniform1i(glGetUniformLocation(a.program, planeNames[i]), 2 + i);
+    }
+    glUniform1i(glGetUniformLocation(a.program, "uPlanar"), a.planar ? 1 : 0);
+    glUniform2i(glGetUniformLocation(a.program, "uChroma"), a.chromaW, a.chromaH);
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(glGetUniformLocation(a.program, "uMode"), showVideo ? 0 : 2);
     glDrawArrays(GL_TRIANGLES, 0, 3);
