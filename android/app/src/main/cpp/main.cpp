@@ -712,12 +712,16 @@ void initGl(App& a) {
 // ---------------------------------------------------------------- text rendering (CPU)
 
 // Draws wrapped text into an RGBA (sRGB) buffer, top-down. Rows listed in `highlightRow` get a bar.
+// bgAlpha < 255 makes a see-through panel (premultiplied alpha): the text then gets a dark outline so it
+// stays readable over any picture.
 void drawText(std::vector<uint8_t>& buf, int W, int H, const std::string& text, const uint8_t bg[3], int scale,
-              int margin, int highlightRow = -1) {
+              int margin, int highlightRow = -1, int bgAlpha = 255) {
     buf.resize((size_t)W * H * 4);
     for (size_t i = 0; i < buf.size(); i += 4) {
-        buf[i] = bg[0]; buf[i + 1] = bg[1]; buf[i + 2] = bg[2]; buf[i + 3] = 255;
+        buf[i] = bg[0] * bgAlpha / 255; buf[i + 1] = bg[1] * bgAlpha / 255; buf[i + 2] = bg[2] * bgAlpha / 255;
+        buf[i + 3] = bgAlpha;
     }
+    const bool outline = bgAlpha < 255;
     const int cw = kGlyphW * scale, ch = kGlyphH * scale;
     const int cols = std::max(1, (W - 2 * margin) / cw);
     if (highlightRow >= 0) {
@@ -725,7 +729,8 @@ void drawText(std::vector<uint8_t>& buf, int W, int H, const std::string& text, 
         for (int y = y0; y < std::min(H, y0 + ch); y++)
             for (int x = margin / 2; x < W - margin / 2; x++) {
                 size_t o = ((size_t)y * W + x) * 4;
-                buf[o] = 40; buf[o + 1] = 90; buf[o + 2] = 170;
+                int al = outline ? 170 : 255;   // the selection bar stays visible, a little see-through
+                buf[o] = 40 * al / 255; buf[o + 1] = 90 * al / 255; buf[o + 2] = 170 * al / 255; buf[o + 3] = al;
             }
     }
     int col = 0, row = 0;
@@ -739,10 +744,23 @@ void drawText(std::vector<uint8_t>& buf, int W, int H, const std::string& text, 
             for (int gy = 0; gy < kGlyphH; gy++)
                 for (int gx = 0; gx < kGlyphW; gx++) {
                     if (!((g[gy] >> (15 - gx)) & 1)) continue;
+                    if (outline) {
+                        // dark edge around each lit pixel, unless that spot is part of the letter itself
+                        for (int dy = -scale; dy < 2 * scale; dy++)
+                            for (int dx = -scale; dx < 2 * scale; dx++) {
+                                int px = x0 + gx * scale + dx, py = y0 + gy * scale + dy;
+                                if (px < 0 || py < 0 || px >= W || py >= H) continue;
+                                size_t o = ((size_t)py * W + px) * 4;
+                                if (buf[o] == 235 && buf[o + 3] == 255) continue;
+                                buf[o] = buf[o] / 4; buf[o + 1] = buf[o + 1] / 4; buf[o + 2] = buf[o + 2] / 4;
+                                buf[o + 3] = std::max<int>(buf[o + 3], 230);
+                            }
+                    }
                     for (int sy = 0; sy < scale; sy++)
                         for (int sx = 0; sx < scale; sx++) {
                             size_t o = ((size_t)(y0 + gy * scale + sy) * W + (x0 + gx * scale + sx)) * 4;
                             buf[o] = buf[o + 1] = buf[o + 2] = 235;
+                            buf[o + 3] = 255;
                         }
                 }
         }
@@ -1701,7 +1719,7 @@ void updateMenu(App& a) {
     for (int i = 0; i < M_COUNT; i++) text += "  " + lines[i] + "\n";
     text += "\n  " + (a.toastTime > 0 ? a.toast : std::string("stick: choose / change    A: select"));
     uint8_t bg[3] = {18, 22, 34};
-    drawText(a.overlay, a.menuSc.w, a.menuSc.h, text, bg, 1, 20, a.menuSel + 1);
+    drawText(a.overlay, a.menuSc.w, a.menuSc.h, text, bg, 1, 20, a.menuSel + 1, 0);   // see-through menu
     uploadToSwapchain(a.menuSc, a.overlay);
 }
 
@@ -1858,6 +1876,7 @@ void renderFrame(App& a, float dt) {
             q.subImage.imageRect = {{0, 0}, {a.menuSc.w, a.menuSc.h}};
             q.pose = a.menuPose;
             q.size = {0.9f, 0.9f * a.menuSc.h / a.menuSc.w};
+            q.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;   // see-through background
             layers.push_back((XrCompositionLayerBaseHeader*)&q);
         }
     }
