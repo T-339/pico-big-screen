@@ -218,6 +218,8 @@ final class DepthWorker implements Runnable {
         }
         report.append("NNAPI devices: ").append(devs.length() == 0 ? "none" : devs.toString().trim()).append("; ");
         // Qualcomm's own runtime on the Hexagon DSP (the XR2's AI processor), 8-bit model only.
+        // First a tiny one-layer model: tells whether the DSP can be used at all, separately from MiDaS.
+        if (!new java.io.File(context.getFilesDir(), "qnn_trying").exists()) report.append(probeDsp()).append("; ");
         // If trying it ever crashes the app, a marker file left behind makes the next start skip it.
         java.io.File marker = new java.io.File(context.getFilesDir(), "qnn_trying");
         boolean crashedBefore = marker.exists();
@@ -229,14 +231,7 @@ final class DepthWorker implements Runnable {
             Engine e = null;
             QnnDelegate d = null;
             try {
-                QnnDelegate.Options o = new QnnDelegate.Options();
-                o.setBackendType(QnnDelegate.Options.BackendType.DSP_BACKEND);
-                o.setSkelLibraryDir(context.getApplicationInfo().nativeLibraryDir);
-                o.setDspOptions(QnnDelegate.Options.DspPerformanceMode.DSP_PERFORMANCE_SUSTAINED_HIGH_PERFORMANCE,
-                        qv[1].equals("UNSIGNED") ? QnnDelegate.Options.DspPdSession.DSP_PD_SESSION_UNSIGNED
-                                : QnnDelegate.Options.DspPdSession.DSP_PD_SESSION_ADAPTIVE);
-                o.setLogLevel(QnnDelegate.Options.LogLevel.LOG_LEVEL_WARN);
-                d = new QnnDelegate(o);
+                d = qnnDsp(qv[1].equals("UNSIGNED"));
                 e = tryEngine(qv[0], q8, d, 2, test);
             } catch (Throwable t) {
                 String m = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
@@ -248,6 +243,7 @@ final class DepthWorker implements Runnable {
             if (e != null) break;   // one working DSP session is enough
         }
         if (!crashedBefore) marker.delete();
+        saveDiagnostics(report.toString());
         plan.add(new String[]{"8-bit on CPU", "q", "cpu"});
         plan.add(new String[]{"CPU", "f", "cpu"});
         for (String[] p : plan) {
@@ -273,6 +269,71 @@ final class DepthWorker implements Runnable {
             best = g;
         }
         return best;
+    }
+
+    private QnnDelegate qnnDsp(boolean unsigned) {
+        QnnDelegate.Options o = new QnnDelegate.Options();
+        o.setBackendType(QnnDelegate.Options.BackendType.DSP_BACKEND);
+        o.setSkelLibraryDir(context.getApplicationInfo().nativeLibraryDir);
+        o.setDspOptions(QnnDelegate.Options.DspPerformanceMode.DSP_PERFORMANCE_SUSTAINED_HIGH_PERFORMANCE,
+                unsigned ? QnnDelegate.Options.DspPdSession.DSP_PD_SESSION_UNSIGNED
+                         : QnnDelegate.Options.DspPdSession.DSP_PD_SESSION_ADAPTIVE);
+        o.setLogLevel(QnnDelegate.Options.LogLevel.LOG_LEVEL_INFO);
+        return new QnnDelegate(o);
+    }
+
+    /** Runs the tiny test model on the DSP. */
+    private String probeDsp() {
+        MappedByteBuffer m = loadModel("dsp_probe.tflite");
+        if (m == null) return "DSP test model: missing";
+        java.io.File marker = new java.io.File(context.getFilesDir(), "qnn_trying");
+        try { marker.createNewFile(); } catch (Exception ignored) {}
+        QnnDelegate d = null;
+        Interpreter tfl = null;
+        try {
+            d = qnnDsp(true);
+            Interpreter.Options o = new Interpreter.Options();
+            o.addDelegate(d);
+            tfl = new Interpreter(m, o);
+            ByteBuffer in = ByteBuffer.allocateDirect(tfl.getInputTensor(0).numBytes()).order(ByteOrder.nativeOrder());
+            ByteBuffer out = ByteBuffer.allocateDirect(tfl.getOutputTensor(0).numBytes()).order(ByteOrder.nativeOrder());
+            tfl.run(in, out);
+            long t0 = SystemClock.elapsedRealtimeNanos();
+            for (int i = 0; i < 5; i++) { in.rewind(); out.rewind(); tfl.run(in, out); }
+            return String.format("DSP test model: WORKS (%.1f ms)", (SystemClock.elapsedRealtimeNanos() - t0) / 5e6);
+        } catch (Throwable t) {
+            String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage().replace('\n', ' ');
+            return "DSP test model: failed (" + (msg.length() > 70 ? msg.substring(0, 70) + "..." : msg) + ")";
+        } finally {
+            if (tfl != null) tfl.close();
+            if (d != null) try { d.close(); } catch (Throwable ignored) {}
+            marker.delete();
+        }
+    }
+
+    /**
+     * Saves the engine test results plus this app's own log lines about Qualcomm/DSP to
+     * /sdcard/Android/data/com.t339.bigscreen/files/ai3d_test.txt, where Pico Bridge can read them.
+     */
+    private void saveDiagnostics(String report) {
+        try {
+            java.io.File dir = context.getExternalFilesDir(null);
+            if (dir == null) return;
+            StringBuilder sb = new StringBuilder("Engines: ").append(report.replace("; ", "\n  ")).append("\n\nLog:\n");
+            java.lang.Process p = Runtime.getRuntime().exec(new String[]{"logcat", "-d", "-v", "time",
+                    "--pid=" + android.os.Process.myPid()});
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
+            java.util.ArrayDeque<String> keep = new java.util.ArrayDeque<>();
+            java.util.regex.Pattern want = java.util.regex.Pattern.compile("(?i)qnn|dsp|rpc|skel|stub|delegate|tflite|BigScreenDepth|hexagon|libcdsp");
+            for (String line; (line = r.readLine()) != null; ) {
+                if (want.matcher(line).find()) { keep.add(line); if (keep.size() > 300) keep.removeFirst(); }
+            }
+            p.destroy();
+            for (String l : keep) sb.append(l).append('\n');
+            try (java.io.FileWriter w = new java.io.FileWriter(new java.io.File(dir, "ai3d_test.txt"))) { w.write(sb.toString()); }
+        } catch (Throwable t) {
+            Log.w(TAG, "couldn't save diagnostics", t);
+        }
     }
 
     private static NnApiDelegate safeNnapi(String acc, boolean fp16) {
