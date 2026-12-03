@@ -39,3 +39,12 @@ Plug in the capture card, choose **Big Screen** and tick "always" so it opens au
 ## Build
 GitHub Actions builds and publishes the APK on every push to `main` (needs the `KEYSTORE_PASS` repo secret).
 `android/app/src/main/cpp/fetch_deps.sh` fetches pinned libusb (LGPL-2.1) and libuvc (BSD).
+
+## AI 3D: what runs where (tested 3 Dec 2026 on Pico Neo 3 Link, Pico OS 5.13.7)
+- **GPU (TFLite GPU delegate):** about 112 ms per depth map, but it steals GPU time from drawing, so the headset drops frames. Last resort only.
+- **NNAPI:** the only device offered is `nnapi-reference` (a CPU reference implementation). The Snapdragon's DSP and HTA aren't exposed.
+- **Qualcomm QNN DSP backend (Hexagon V66):** this is a dead end.
+  - Unsigned PD is refused.
+  - A signed PD opens, but loading `libQnnDspV66Skel.so` fails with "signature verify start failed". There's no testsig on the device, and adding one needs root.
+- **CPU, 8-bit MiDaS (XNNPACK):** about 85–105 ms (10 maps/s). This is what's used.
+- The engine test results and Qualcomm log lines are saved to `/sdcard/Android/data/com.t339.bigscreen/files/ai3d_test.txt`, readable through Pico Bridge's `read_text`.
