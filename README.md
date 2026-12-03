@@ -21,9 +21,12 @@ and play a Switch, Xbox or anything else on a huge flat or curved screen in VR.
 | Right stick left/right | Make the screen smaller / bigger |
 | Left stick up/down | More / less curve (down to flat) |
 | A or X | Recenter the screen where you're looking (keeps tilt, so it works lying down) |
-| B or Y | Menu: shape presets, ambient glow, passthrough, 3D mode, sharpen, scanlines, favourites, info |
+| B or Y | Menu: game presets, screen shape, rotate (vertical/TATE), ambient glow, passthrough, 3D mode (incl. AI 3D), sharpen, scanlines, 3 saved profiles, info |
 
-Settings and three favourite screen setups are remembered between sessions.
+Settings and three saved profiles (everything: shape, glow, 3D, filters, rotation) are remembered between sessions.
+
+**AI 3D (experimental)** runs the MiDaS depth model (Qualcomm AI Hub TFLite build, MIT licence) on a 256x256 copy of the picture
+and shifts each pixel per eye by its depth. The model is downloaded at build time.
 
 **Ambient glow** spreads the picture's edge colours onto a soft layer behind the screen (like Hyperion/Ambilight).
 **3D mode** shows side-by-side or top-bottom 3D sources (e.g. emulators or PC games outputting SBS) with one half per eye.

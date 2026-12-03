@@ -41,6 +41,14 @@ jobs:
       - name: Build libjpeg-turbo (MJPEG decoding)
         run: bash android/app/src/main/cpp/build_jpeg.sh
 
+      - name: Fetch MiDaS depth model (AI 3D)
+        run: |
+          curl -sSL -o midas.zip https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/midas/releases/v0.65.0/midas-tflite-float.zip
+          unzip -o -q midas.zip -d midas
+          mkdir -p android/app/src/main/assets
+          cp "$(find midas -name '*.tflite' | head -1)" android/app/src/main/assets/midas.tflite
+          ls -la android/app/src/main/assets
+
       - name: Build
         working-directory: android
         env:

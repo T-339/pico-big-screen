@@ -5,3 +5,4 @@ android/app/.cxx/
 android/app/src/main/cpp/third_party/
 local.properties
 *.apk
+android/app/src/main/assets/midas.tflite

@@ -17,6 +17,7 @@
 #include <openxr/openxr_platform.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -61,6 +62,49 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_t339_bigscreen_MainActivity_nativeUsbClosed(JNIEnv*, jclass) {
     LOGI("USB device closed");
     uvcsrc::close();
+}
+
+// ---------------------------------------------------------------- AI 3D depth worker (DepthWorker.java)
+
+static const int kDepthSize = 256;
+static std::atomic<bool> g_depthWanted{false};
+static std::mutex g_smallMutex;
+static std::vector<uint8_t> g_small(kDepthSize * kDepthSize * 3);
+static bool g_smallNew = false;
+static std::mutex g_depthMutex;
+static std::vector<float> g_depth(kDepthSize * kDepthSize, 0.5f);
+static uint64_t g_depthSeq = 0;
+static float g_depthMs = 0;
+static std::string g_depthInfo = "not started";
+static int g_depthCount = 0;
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_t339_bigscreen_DepthWorker_nativeDepthWanted(JNIEnv*, jclass) {
+    return g_depthWanted.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_t339_bigscreen_DepthWorker_nativeGetSmallFrame(JNIEnv* env, jclass, jbyteArray rgb) {
+    std::lock_guard<std::mutex> l(g_smallMutex);
+    if (!g_smallNew) return JNI_FALSE;
+    env->SetByteArrayRegion(rgb, 0, (jsize)g_small.size(), (const jbyte*)g_small.data());
+    g_smallNew = false;
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_t339_bigscreen_DepthWorker_nativeSetDepth(JNIEnv* env, jclass, jfloatArray depth, jfloat ms, jstring info) {
+    std::lock_guard<std::mutex> l(g_depthMutex);
+    if (info) {
+        const char* c = env->GetStringUTFChars(info, nullptr);
+        g_depthInfo = c;
+        env->ReleaseStringUTFChars(info, c);
+    }
+    if (!depth) return;
+    env->GetFloatArrayRegion(depth, 0, (jsize)g_depth.size(), g_depth.data());
+    g_depthMs = g_depthMs * 0.9f + ms * 0.1f;
+    g_depthSeq++;
+    g_depthCount++;
 }
 
 namespace {
@@ -119,28 +163,51 @@ struct ScreenShape {
     float curve = 0.5f;     // 0 = flat, 1 = curved round your head
 };
 
-struct Settings {
+// Everything about how the picture looks; game presets and the three saved profiles are Looks.
+struct Look {
     ScreenShape shape;
     int glow = 2;          // 0 off, 1 low, 2 medium, 3 high
-    int passthrough = 0;   // 0 off, 1 on
-    int mode3d = 0;        // 0 2D, 1 side-by-side, 2 top-bottom
+    int mode3d = 0;        // 0 2D, 1 side-by-side, 2 top-bottom, 3 AI 3D
     int swapEyes = 0;
     int sharpen = 0;       // 0 off, 1 low, 2 high
     int scanlines = 0;     // 0 off, 1 on
-    ScreenShape favourites[3];
-    bool favSet[3] = {false, false, false};
+    int rotate = 0;        // 0 none, 1 = 90 degrees, 2 = 270 degrees (vertical "TATE" games)
+    int aiStrength = 1;    // 0 low, 1 medium, 2 high
+};
+
+struct Settings : Look {
+    int passthrough = 0;   // 0 off, 1 on
+    Look profiles[3];
+    bool profSet[3] = {false, false, false};
 };
 
 std::string g_settingsPath;
 
+void writeLook(FILE* f, const Look& l) {
+    fprintf(f, "%f %f %f %d %d %d %d %d %d %d\n", l.shape.distance, l.shape.width, l.shape.curve, l.glow, l.mode3d,
+            l.swapEyes, l.sharpen, l.scanlines, l.rotate, l.aiStrength);
+}
+bool readLook(FILE* f, Look& l) {
+    return fscanf(f, "%f %f %f %d %d %d %d %d %d %d", &l.shape.distance, &l.shape.width, &l.shape.curve, &l.glow,
+                  &l.mode3d, &l.swapEyes, &l.sharpen, &l.scanlines, &l.rotate, &l.aiStrength) == 10;
+}
+void sanitize(Look& l) {
+    l.glow = std::max(0, std::min(3, l.glow));
+    l.mode3d = std::max(0, std::min(3, l.mode3d));
+    l.sharpen = std::max(0, std::min(2, l.sharpen));
+    l.rotate = std::max(0, std::min(2, l.rotate));
+    l.aiStrength = std::max(0, std::min(2, l.aiStrength));
+}
+
 void saveSettings(const Settings& s) {
     FILE* f = fopen(g_settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "v2\n%f %f %f\n%d %d %d %d %d %d\n", s.shape.distance, s.shape.width, s.shape.curve, s.glow,
-            s.passthrough, s.mode3d, s.swapEyes, s.sharpen, s.scanlines);
-    for (int i = 0; i < 3; i++)
-        fprintf(f, "%d %f %f %f\n", s.favSet[i] ? 1 : 0, s.favourites[i].distance, s.favourites[i].width,
-                s.favourites[i].curve);
+    fprintf(f, "v3 %d\n", s.passthrough);
+    writeLook(f, s);
+    for (int i = 0; i < 3; i++) {
+        fprintf(f, "%d ", s.profSet[i] ? 1 : 0);
+        writeLook(f, s.profiles[i]);
+    }
     fclose(f);
 }
 
@@ -149,21 +216,19 @@ void loadSettings(Settings& s) {
     if (!f) return;
     char ver[8] = {0};
     Settings t;
-    if (fscanf(f, "%7s", ver) == 1 && strcmp(ver, "v2") == 0) {
-        if (fscanf(f, "%f %f %f", &t.shape.distance, &t.shape.width, &t.shape.curve) == 3 &&
-            fscanf(f, "%d %d %d %d %d %d", &t.glow, &t.passthrough, &t.mode3d, &t.swapEyes, &t.sharpen,
-                   &t.scanlines) == 6) {
-            for (int i = 0; i < 3; i++) {
-                int set = 0;
-                if (fscanf(f, "%d %f %f %f", &set, &t.favourites[i].distance, &t.favourites[i].width,
-                           &t.favourites[i].curve) == 4)
-                    t.favSet[i] = set != 0;
-            }
-            s = t;
+    if (fscanf(f, "%7s", ver) == 1 && strcmp(ver, "v3") == 0 && fscanf(f, "%d", &t.passthrough) == 1 &&
+        readLook(f, t)) {
+        for (int i = 0; i < 3; i++) {
+            int set = 0;
+            if (fscanf(f, "%d", &set) == 1 && readLook(f, t.profiles[i])) t.profSet[i] = set != 0;
         }
+        sanitize(t);
+        for (auto& p : t.profiles) sanitize(p);
+        s = t;
     } else {
-        // v1 file: just "distance width curve"
+        // older files start with the screen shape
         rewind(f);
+        if (strcmp(ver, "v2") == 0) fscanf(f, "%7s", ver);
         if (fscanf(f, "%f %f %f", &t.shape.distance, &t.shape.width, &t.shape.curve) == 3) s.shape = t.shape;
     }
     fclose(f);
@@ -195,6 +260,10 @@ uniform int uMode;        // 0 = video, 2 = status text image
 uniform int uLinearize;   // swapchain is sRGB: output linear values
 uniform float uSharpen;   // 0 = off
 uniform float uScanlines; // 0 = off, else strength
+uniform highp sampler2D uDepth;  // AI 3D: 0 = far .. 1 = near
+uniform float uDepthAmount;      // AI 3D: max shift as a fraction of the width (0 = off)
+uniform float uEye;              // -1 left eye, +1 right eye
+uniform int uOffsetX;            // x offset of this eye's half in the render target
 out vec4 outColor;
 
 vec3 toLinear(vec3 c) {
@@ -225,8 +294,15 @@ void main() {
     if (uMode == 2) {
         rgb = texelFetch(uOverlay, ivec2(p.x, uTarget.y - 1 - p.y), 0).rgb;
     } else {
-        int vx = p.x * uVideo.x / uTarget.x;
+        int px = p.x - uOffsetX;
+        int vx = px * uVideo.x / uTarget.x;
         int vy = (uTarget.y - 1 - p.y) * uVideo.y / uTarget.y;   // video rows go top-down
+        if (uDepthAmount > 0.0) {
+            // Shift each pixel sideways by its depth: near things move apart between the eyes and pop out.
+            vec2 uv = vec2((float(vx) + 0.5) / float(uVideo.x), (float(vy) + 0.5) / float(uVideo.y));
+            float d = texture(uDepth, uv).r - 0.5;
+            vx += int(floor(uEye * d * uDepthAmount * float(uVideo.x) + 0.5));
+        }
         rgb = videoRGB(vx, vy);
         if (uSharpen > 0.0) {
             vec3 n = videoRGB(vx, vy - 1) + videoRGB(vx, vy + 1) + videoRGB(vx - 1, vy) + videoRGB(vx + 1, vy);
@@ -275,7 +351,7 @@ struct Hand {
 };
 
 enum MenuItem {
-    M_SHAPE, M_GLOW, M_PASSTHROUGH, M_3D, M_SWAP, M_SHARPEN, M_SCANLINES,
+    M_GAME, M_SHAPE, M_ROTATE, M_GLOW, M_PASSTHROUGH, M_3D, M_AI, M_SWAP, M_SHARPEN, M_SCANLINES,
     M_LOAD1, M_LOAD2, M_LOAD3, M_SAVE1, M_SAVE2, M_SAVE3, M_INFO, M_CLOSE, M_COUNT
 };
 
@@ -301,7 +377,7 @@ struct App {
     std::string refreshRates, bindingInfo;
     int64_t swapFormat = 0;
 
-    Swapchain screen, glowSc, menuSc;
+    Swapchain screen, stereoSc, glowSc, menuSc;   // stereoSc: AI 3D, left eye | right eye
 
     // Passthrough (XR_FB_passthrough)
     XrPassthroughFB passthrough = XR_NULL_HANDLE;
@@ -323,7 +399,11 @@ struct App {
     int menuStickDir = 0;
 
     // GL
-    GLuint program = 0, fbo = 0, videoTex = 0, vao = 0, overlayTex = 0;
+    GLuint program = 0, fbo = 0, videoTex = 0, vao = 0, overlayTex = 0, depthTex = 0;
+    uint64_t depthSeq = 0;
+    bool depthReady = false, stereoShown = false;
+    int depthStatCount = 0;
+    float depthFps = 0;
     GLuint planeTex[3] = {0, 0, 0};
     int texW = 0, texH = 0;
     int planeW = 0, planeH = 0, chromaW = 0, chromaH = 0;
@@ -368,7 +448,26 @@ struct App {
 
 const char* kGlowNames[] = {"Off", "Low", "Medium", "High"};
 const float kGlowStrength[] = {0.0f, 0.35f, 0.6f, 0.9f};
-const char* k3dNames[] = {"2D", "Side-by-side 3D", "Top-bottom 3D"};
+const char* k3dNames[] = {"2D", "Side-by-side 3D", "Top-bottom 3D", "AI 3D (experimental)"};
+const char* kAiNames[] = {"Low", "Medium", "High"};
+const float kAiAmount[] = {0.008f, 0.015f, 0.025f};
+const char* kRotateNames[] = {"None", "90 degrees (vertical)", "270 degrees (vertical)"};
+
+struct GamePreset { const char* name; Look look; };
+Look makeLook(ScreenShape sh, int glow, int sharpen, int scan, int rotate) {
+    Look l;
+    l.shape = sh; l.glow = glow; l.sharpen = sharpen; l.scanlines = scan; l.rotate = rotate;
+    return l;
+}
+const GamePreset kGames[] = {
+    {"Shooter - vertical (TATE)", makeLook({2.4f, 2.6f, 0.0f}, 2, 0, 1, 1)},
+    {"Shooter - vertical, other way", makeLook({2.4f, 2.6f, 0.0f}, 2, 0, 1, 2)},
+    {"Retro arcade", makeLook({2.8f, 3.6f, 0.35f}, 2, 1, 1, 0)},
+    {"Film night", makeLook({4.5f, 9.0f, 0.75f}, 1, 0, 0, 0)},
+    {"Racing / action", makeLook({2.4f, 6.0f, 1.0f}, 3, 1, 0, 0)},
+    {"Sharp desktop", makeLook({1.6f, 1.9f, 0.0f}, 0, 1, 0, 0)},
+};
+const int kGameCount = 6;
 const char* kSharpenNames[] = {"Off", "Low", "High"};
 const float kSharpenAmount[] = {0.0f, 0.12f, 0.3f};
 
@@ -620,8 +719,17 @@ bool initXr(App& a) {
     a.swapFormat = GL_RGBA8;
     for (int64_t f : formats) if (f == GL_SRGB8_ALPHA8) a.swapFormat = GL_SRGB8_ALPHA8;
     if (!makeSwapchain(a, a.screen, 1920, 1080)) return false;
+    makeSwapchain(a, a.stereoSc, 3840, 1080);
     makeSwapchain(a, a.glowSc, 96, 54);
-    makeSwapchain(a, a.menuSc, 1024, 704);
+    makeSwapchain(a, a.menuSc, 1024, 768);
+
+    glGenTextures(1, &a.depthTex);
+    glBindTexture(GL_TEXTURE_2D, a.depthTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16F, kDepthSize, kDepthSize);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
     glGenTextures(1, &a.overlayTex);
     glBindTexture(GL_TEXTURE_2D, a.overlayTex);
@@ -758,12 +866,26 @@ void applyShape(App& a, const ScreenShape& s) {
     a.idleTime = 0;
 }
 
+void applyLook(App& a, const Look& l) {
+    static_cast<Look&>(a.settings) = l;
+    a.screenDirty = true;
+    a.settingsDirty = true;
+    a.idleTime = 0;
+}
+
 // Changes the selected menu item's value (dir = +1 / -1), or runs it (dir = 0, "A").
 void menuActivate(App& a, int dir) {
     Settings& s = a.settings;
     int step = dir == 0 ? 1 : dir;
     auto cyc = [&](int& v, int n) { v = ((v + step) % n + n) % n; };
     switch (a.menuSel) {
+        case M_GAME: {
+            static int g = -1;
+            g = ((g + step) % kGameCount + kGameCount) % kGameCount;
+            applyLook(a, kGames[g].look);
+            showToast(a, std::string("Preset: ") + kGames[g].name);
+            break;
+        }
         case M_SHAPE: {
             static int preset = 0;
             preset = ((preset + step) % kPresetCount + kPresetCount) % kPresetCount;
@@ -771,28 +893,30 @@ void menuActivate(App& a, int dir) {
             showToast(a, kPresets[preset].name);
             break;
         }
+        case M_ROTATE: cyc(s.rotate, 3); break;
         case M_GLOW: cyc(s.glow, 4); break;
         case M_PASSTHROUGH:
             if (!a.passthroughOk) { showToast(a, "Passthrough isn't available to apps on this headset"); return; }
             cyc(s.passthrough, 2);
             break;
-        case M_3D: cyc(s.mode3d, 3); break;
+        case M_3D: cyc(s.mode3d, 4); a.screenDirty = true; break;
+        case M_AI: cyc(s.aiStrength, 3); a.screenDirty = true; break;
         case M_SWAP: cyc(s.swapEyes, 2); break;
         case M_SHARPEN: cyc(s.sharpen, 3); a.screenDirty = true; break;
         case M_SCANLINES: cyc(s.scanlines, 2); a.screenDirty = true; break;
         case M_LOAD1: case M_LOAD2: case M_LOAD3: {
             int i = a.menuSel - M_LOAD1;
-            if (!s.favSet[i]) { showToast(a, "Favourite " + std::to_string(i + 1) + " is empty"); return; }
-            applyShape(a, s.favourites[i]);
-            showToast(a, "Loaded favourite " + std::to_string(i + 1));
+            if (!s.profSet[i]) { showToast(a, "Profile " + std::to_string(i + 1) + " is empty"); return; }
+            applyLook(a, s.profiles[i]);
+            showToast(a, "Loaded profile " + std::to_string(i + 1));
             break;
         }
         case M_SAVE1: case M_SAVE2: case M_SAVE3: {
             if (dir != 0) return;
             int i = a.menuSel - M_SAVE1;
-            s.favourites[i] = s.shape;
-            s.favSet[i] = true;
-            showToast(a, "Saved favourite " + std::to_string(i + 1));
+            s.profiles[i] = static_cast<const Look&>(s);
+            s.profSet[i] = true;
+            showToast(a, "Saved everything to profile " + std::to_string(i + 1));
             break;
         }
         case M_INFO: a.showInfo = !a.showInfo; a.screenDirty = true; break;
@@ -1018,6 +1142,40 @@ void updateGlow(App& a) {
     uploadToSwapchain(a.glowSc, a.glowPixels);
 }
 
+// Copies a 256x256 sRGB version of the current frame for the depth model.
+void publishSmallFrame(App& a) {
+    std::lock_guard<std::mutex> l(g_smallMutex);
+    if (g_smallNew) return;   // worker hasn't taken the previous one yet
+    const uvcsrc::Frame& f = a.frame;
+    const int N = kDepthSize;
+    size_t ySize = (size_t)f.width * f.height, cSize = (size_t)f.chromaW * f.chromaH;
+    for (int y = 0; y < N; y++) {
+        int sy = (int)((y + 0.5f) * f.height / N);
+        for (int x = 0; x < N; x++) {
+            int sx = (int)((x + 0.5f) * f.width / N);
+            float Y, U, V, rgb[3];
+            if (f.format == uvcsrc::Format::YUY2) {
+                const uint8_t* px = f.data.data() + ((size_t)sy * f.width + (sx & ~1)) * 2;
+                Y = (((sx & 1) ? px[2] : px[0]) / 255.0f - 16.0f / 255.0f) * (255.0f / 219.0f);
+                U = (px[1] / 255.0f - 0.5f) * (255.0f / 224.0f);
+                V = (px[3] / 255.0f - 0.5f) * (255.0f / 224.0f);
+                rgb[0] = Y + 1.5748f * V; rgb[1] = Y - 0.1873f * U - 0.4681f * V; rgb[2] = Y + 1.8556f * U;
+            } else {
+                int cx = sx * f.chromaW / f.width, cy = sy * f.chromaH / f.height;
+                Y = f.data[(size_t)sy * f.width + sx] / 255.0f;
+                U = f.data[ySize + (size_t)cy * f.chromaW + cx] / 255.0f - 0.5f;
+                V = f.data[ySize + cSize + (size_t)cy * f.chromaW + cx] / 255.0f - 0.5f;
+                rgb[0] = Y + 1.402f * V; rgb[1] = Y - 0.344136f * U - 0.714136f * V; rgb[2] = Y + 1.772f * U;
+            }
+            uint8_t* o = &g_small[((size_t)y * N + x) * 3];
+            for (int c = 0; c < 3; c++) o[c] = (uint8_t)(clampf(rgb[c], 0, 1) * 255.0f);
+        }
+    }
+    g_smallNew = true;
+}
+
+bool aiActive(const App& a) { return a.settings.mode3d == 3 && a.settings.rotate == 0; }
+
 const char* statusName(int st) {
     switch (st) {
         case 0: return "waiting for capture card";
@@ -1077,6 +1235,21 @@ void updateScreen(App& a) {
             a.haveVideo = true;
             a.statUploads++;
             if (a.settings.glow > 0 && (++a.glowCounter % 2) == 0) computeAverages(a);
+            if (aiActive(a)) publishSmallFrame(a);
+        }
+    }
+
+    // AI 3D: pick up the newest depth map from the worker.
+    g_depthWanted = aiActive(a) && a.haveVideo;
+    bool newDepth = false;
+    {
+        std::lock_guard<std::mutex> l(g_depthMutex);
+        if (g_depthSeq != a.depthSeq) {
+            a.depthSeq = g_depthSeq;
+            glBindTexture(GL_TEXTURE_2D, a.depthTex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kDepthSize, kDepthSize, GL_RED, GL_FLOAT, g_depth.data());
+            a.depthReady = true;
+            newDepth = true;
         }
     }
 
@@ -1093,11 +1266,19 @@ void updateScreen(App& a) {
                  a.refreshRate > 0 ? (std::to_string((int)a.refreshRate) + " Hz").c_str() : "system default",
                  a.refreshRates.empty() ? "not reported" : a.refreshRates.c_str(),
                  a.passthroughOk ? "available" : "not available", a.bindingInfo.c_str());
-        text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() + stats +
+        std::string depthLine;
+        {
+            std::lock_guard<std::mutex> l(g_depthMutex);
+            char d[300];
+            snprintf(d, sizeof d, "\nAI 3D: %s, %.0f ms, %.1f depth maps/s", g_depthInfo.c_str(), g_depthMs, a.depthFps);
+            depthLine = d;
+        }
+        text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() + stats + depthLine +
                "\n\nB / Y = menu   A / X = recenter   grip = grab & move\n"
                "right stick = distance & size   left stick = curve";
     }
-    bool redraw = newFrame || !a.screen.hasImage || a.screenDirty ||
+    bool stereo = showVideo && aiActive(a) && a.depthReady;
+    bool redraw = newFrame || newDepth || !a.screen.hasImage || a.screenDirty ||
                   (!showVideo && (st != a.drawnStatus || text != a.drawnText));
     if (!redraw) return;
     a.screenDirty = false;
@@ -1114,16 +1295,16 @@ void updateScreen(App& a) {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, a.screen.w, a.screen.h, GL_RGBA, GL_UNSIGNED_BYTE, a.overlay.data());
     }
 
+    Swapchain& target = stereo ? a.stereoSc : a.screen;
     uint32_t idx = 0;
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    if (XR_FAILED(xrAcquireSwapchainImage(a.screen.handle, &ai, &idx))) return;
+    if (XR_FAILED(xrAcquireSwapchainImage(target.handle, &ai, &idx))) return;
     XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
     wi.timeout = XR_INFINITE_DURATION;
-    xrWaitSwapchainImage(a.screen.handle, &wi);
+    xrWaitSwapchainImage(target.handle, &wi);
 
     glBindFramebuffer(GL_FRAMEBUFFER, a.fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.screen.images[idx].image, 0);
-    glViewport(0, 0, a.screen.w, a.screen.h);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.images[idx].image, 0);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glUseProgram(a.program);
@@ -1150,12 +1331,32 @@ void updateScreen(App& a) {
     glUniform1f(glGetUniformLocation(prog, "uSharpen"), kSharpenAmount[a.settings.sharpen]);
     glUniform1f(glGetUniformLocation(prog, "uScanlines"), a.settings.scanlines ? 0.35f : 0.0f);
     glUniform1i(glGetUniformLocation(prog, "uMode"), showVideo ? 0 : 2);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, a.depthTex);
+    glUniform1i(glGetUniformLocation(prog, "uDepth"), 5);
+    glActiveTexture(GL_TEXTURE0);
+    if (stereo) {
+        // Left eye in the left half, right eye in the right half, each shifted by depth.
+        for (int eye = 0; eye < 2; eye++) {
+            glViewport(eye * a.screen.w, 0, a.screen.w, a.screen.h);
+            glUniform1i(glGetUniformLocation(prog, "uOffsetX"), eye * a.screen.w);
+            glUniform1f(glGetUniformLocation(prog, "uEye"), eye == 0 ? -1.0f : 1.0f);
+            glUniform1f(glGetUniformLocation(prog, "uDepthAmount"), kAiAmount[a.settings.aiStrength]);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+    } else {
+        glViewport(0, 0, a.screen.w, a.screen.h);
+        glUniform1i(glGetUniformLocation(prog, "uOffsetX"), 0);
+        glUniform1f(glGetUniformLocation(prog, "uEye"), 0.0f);
+        glUniform1f(glGetUniformLocation(prog, "uDepthAmount"), 0.0f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    xrReleaseSwapchainImage(a.screen.handle, &ri);
-    a.screen.hasImage = true;
+    xrReleaseSwapchainImage(target.handle, &ri);
+    target.hasImage = true;
+    a.stereoShown = stereo;
     a.drawnStatus = st;
     a.drawnText = text;
 }
@@ -1164,28 +1365,31 @@ void updateMenu(App& a) {
     if (!a.menuDirty) return;
     a.menuDirty = false;
     const Settings& s = a.settings;
-    auto fav = [&](int i, bool save) {
-        std::string t = save ? "Save as favourite " : "Load favourite ";
+    auto prof = [&](int i, bool save) {
+        std::string t = save ? "Save everything as profile " : "Load profile ";
         t += std::to_string(i + 1);
-        if (!save) t += s.favSet[i] ? "" : "   (empty)";
+        if (!save && !s.profSet[i]) t += "   (empty)";
         return t;
     };
     std::string lines[M_COUNT];
-    lines[M_SHAPE] = "Screen shape:  < presets >";
+    lines[M_GAME] = "Game preset:  < choose >";
+    lines[M_SHAPE] = "Screen shape:  < choose >";
+    lines[M_ROTATE] = std::string("Rotate:  ") + kRotateNames[s.rotate];
     lines[M_GLOW] = std::string("Ambient glow:  ") + kGlowNames[s.glow];
     lines[M_PASSTHROUGH] = std::string("Passthrough:  ") + (!a.passthroughOk ? "not available" : (s.passthrough ? "On" : "Off"));
     lines[M_3D] = std::string("3D mode:  ") + k3dNames[s.mode3d];
+    lines[M_AI] = std::string("AI 3D depth:  ") + kAiNames[s.aiStrength];
     lines[M_SWAP] = std::string("Swap 3D eyes:  ") + (s.swapEyes ? "On" : "Off");
     lines[M_SHARPEN] = std::string("Sharpen:  ") + kSharpenNames[s.sharpen];
     lines[M_SCANLINES] = std::string("Scanlines:  ") + (s.scanlines ? "On" : "Off");
-    for (int i = 0; i < 3; i++) { lines[M_LOAD1 + i] = fav(i, false); lines[M_SAVE1 + i] = fav(i, true); }
+    for (int i = 0; i < 3; i++) { lines[M_LOAD1 + i] = prof(i, false); lines[M_SAVE1 + i] = prof(i, true); }
     lines[M_INFO] = std::string("Info screen:  ") + (a.showInfo ? "On" : "Off");
     lines[M_CLOSE] = "Close menu";
     std::string text = "  BIG SCREEN MENU\n";
     for (int i = 0; i < M_COUNT; i++) text += "  " + lines[i] + "\n";
     text += "\n  " + (a.toastTime > 0 ? a.toast : std::string("stick: choose / change    A: select"));
     uint8_t bg[3] = {18, 22, 34};
-    drawText(a.overlay, a.menuSc.w, a.menuSc.h, text, bg, 1, 24, a.menuSel + 1);
+    drawText(a.overlay, a.menuSc.w, a.menuSc.h, text, bg, 1, 20, a.menuSel + 1);
     uploadToSwapchain(a.menuSc, a.overlay);
 }
 
@@ -1209,6 +1413,11 @@ void renderFrame(App& a, float dt) {
         a.cardFps = (cf - a.statCardFrames) / a.statTimer;
         a.uploadFps = a.statUploads / a.statTimer;
         a.displayFps = a.statDisplayFrames / a.statTimer;
+        {
+            std::lock_guard<std::mutex> l(g_depthMutex);
+            a.depthFps = (g_depthCount - a.depthStatCount) / a.statTimer;
+            a.depthStatCount = g_depthCount;
+        }
         a.statCardFrames = cf;
         a.statUploads = 0;
         a.statDisplayFrames = 0;
@@ -1239,8 +1448,12 @@ void renderFrame(App& a, float dt) {
             float height = s.width / aspect;
             float radius = s.curve > 0.02f ? s.distance / s.curve : 0;
             float angle = radius > 0 ? s.width / radius : 0;
-            bool curved = a.hasCylinder && radius > 0 && angle > 0.01f;
+            bool rotated = a.settings.rotate != 0;
+            // Vertical (TATE) screens are always flat: a cylinder can only curve sideways.
+            bool curved = a.hasCylinder && radius > 0 && angle > 0.01f && !rotated;
             angle = std::min(angle, 2 * kPi * 0.98f);
+            XrQuaternionf orient = a.anchor.orientation;
+            if (rotated) orient = quatMul(orient, quatAxisAngle(0, 0, 1, a.settings.rotate == 1 ? -kPi / 2 : kPi / 2));
             XrCompositionLayerFlags blend = a.passthroughRunning ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
 
             auto addLayer = [&](const Swapchain& sc, XrRect2Di rect, XrEyeVisibility eye, float extraDist,
@@ -1269,7 +1482,7 @@ void renderFrame(App& a, float dt) {
                     q.space = a.localSpace;
                     q.eyeVisibility = eye;
                     q.subImage = sub;
-                    q.pose.orientation = a.anchor.orientation;
+                    q.pose.orientation = orient;
                     q.pose.position = add(a.anchor.position, quatRotate(a.anchor.orientation, {0, 0, -(s.distance + extraDist)}));
                     q.size = {s.width * scale, height * scale};
                     layers.push_back((XrCompositionLayerBaseHeader*)&q);
@@ -1281,14 +1494,19 @@ void renderFrame(App& a, float dt) {
                          XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT);
 
             int W = a.screen.w, H = a.screen.h;
-            int m3d = a.showInfo || !a.haveVideo ? 0 : a.settings.mode3d;
-            if (m3d == 0) {
+            int m3d = a.showInfo || !a.haveVideo || rotated ? 0 : a.settings.mode3d;
+            bool sw = a.settings.swapEyes != 0;
+            if (m3d == 3 && a.stereoShown && a.stereoSc.hasImage) {
+                // AI 3D: left half = left eye, right half = right eye.
+                XrRect2Di l{{0, 0}, {W, H}}, r{{W, 0}, {W, H}};
+                addLayer(a.stereoSc, sw ? r : l, XR_EYE_VISIBILITY_LEFT, 0, 1, blend);
+                addLayer(a.stereoSc, sw ? l : r, XR_EYE_VISIBILITY_RIGHT, 0, 1, blend);
+            } else if (m3d == 0 || m3d == 3) {
                 addLayer(a.screen, {{0, 0}, {W, H}}, XR_EYE_VISIBILITY_BOTH, 0, 1, blend);
             } else {
                 // GL images are bottom-up: the top half of the picture is at y = H/2.
                 XrRect2Di first = m3d == 1 ? XrRect2Di{{0, 0}, {W / 2, H}} : XrRect2Di{{0, H / 2}, {W, H / 2}};
                 XrRect2Di second = m3d == 1 ? XrRect2Di{{W / 2, 0}, {W / 2, H}} : XrRect2Di{{0, 0}, {W, H / 2}};
-                bool sw = a.settings.swapEyes != 0;
                 addLayer(a.screen, sw ? second : first, XR_EYE_VISIBILITY_LEFT, 0, 1, blend);
                 addLayer(a.screen, sw ? first : second, XR_EYE_VISIBILITY_RIGHT, 0, 1, blend);
             }
@@ -1379,7 +1597,7 @@ void android_main(android_app* app) {
     }
 
     saveSettings(a.settings);
-    for (Swapchain* sc : {&a.screen, &a.glowSc, &a.menuSc})
+    for (Swapchain* sc : {&a.screen, &a.stereoSc, &a.glowSc, &a.menuSc})
         if (sc->handle) xrDestroySwapchain(sc->handle);
     if (a.session) xrDestroySession(a.session);
     if (a.instance) xrDestroyInstance(a.instance);

@@ -38,6 +38,7 @@ public class MainActivity extends NativeActivity {
     private UsbDevice currentDevice;
     private UsbDeviceConnection connection;
     private final AudioPassthrough audio = new AudioPassthrough(this);
+    private final DepthWorker depth = new DepthWorker(this);
     private boolean permissionPending;
     private long permissionAskedAt;
     private String usbState = "waiting for a capture card";
@@ -100,6 +101,7 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        depth.start();
         scanDevices();
         if (currentDevice != null) audio.start();
     }
@@ -107,6 +109,7 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onPause() {
         audio.stop();
+        depth.stop();
         super.onPause();
     }
 

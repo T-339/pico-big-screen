@@ -23,6 +23,9 @@ android {
 
     buildFeatures { prefab true }
 
+    // The depth model is memory-mapped straight out of the APK.
+    androidResources { noCompress 'tflite' }
+
     externalNativeBuild {
         cmake {
             path 'src/main/cpp/CMakeLists.txt'
@@ -56,4 +59,8 @@ android {
 
 dependencies {
     implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.65'
+    // AI 2D-to-3D: MiDaS depth estimation
+    implementation 'org.tensorflow:tensorflow-lite:2.16.1'
+    implementation 'org.tensorflow:tensorflow-lite-gpu:2.16.1'
+    implementation 'org.tensorflow:tensorflow-lite-gpu-api:2.16.1'
 }
