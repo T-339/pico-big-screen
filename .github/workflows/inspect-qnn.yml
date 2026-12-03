@@ -1,0 +1,22 @@
+name: Inspect QNN packages
+on:
+  push:
+    paths: [".github/workflows/inspect-qnn.yml"]
+  workflow_dispatch:
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: List what the Maven QNN packages contain
+        run: |
+          for v in 2.50.0 2.34.0 2.29.0; do
+            for a in qnn-runtime qnn-litert-delegate; do
+              echo "=== $a $v"
+              curl -fsSL -o $a.aar "https://repo1.maven.org/maven2/com/qualcomm/qti/$a/$v/$a-$v.aar" || { echo missing; continue; }
+              ls -la $a.aar
+              unzip -l $a.aar | awk '{print $1, $4}' | grep -v "^0 " | grep -i "so$\|jar$\|txt$" | head -80
+            done
+          done
+          unzip -o -q qnn-litert-delegate.aar classes.jar && unzip -l classes.jar | head -30
+          unzip -o -q classes.jar -d cls && javap -cp cls 'com.qualcomm.qti.QnnDelegate$Options' 2>/dev/null || find cls -name "*.class" | head -20
+          for c in $(find cls -name 'QnnDelegate*Options*.class' | sed 's|cls/||;s|\.class||;s|/|.|g'); do javap -cp cls "$c"; done
