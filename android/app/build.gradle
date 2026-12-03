@@ -50,6 +50,15 @@ android {
         }
     }
 
+    packaging {
+        jniLibs {
+            // The Hexagon DSP loads its half of Qualcomm's runtime from files on disk.
+            useLegacyPackaging true
+            // Only the DSP backend suits the XR2 (Hexagon V66): leave out the HTP/GPU parts (~100 MB).
+            excludes += ['**/libQnnHtp*.so', '**/libQnnGpu.so']
+        }
+    }
+
     lint {
         // targetSdk 29 is deliberate (headset OS); don't fail release builds over it.
         checkReleaseBuilds false
@@ -63,4 +72,7 @@ dependencies {
     implementation 'org.tensorflow:tensorflow-lite:2.16.1'
     implementation 'org.tensorflow:tensorflow-lite-gpu:2.16.1'
     implementation 'org.tensorflow:tensorflow-lite-gpu-api:2.16.1'
+    // Experiment: run the depth model on the Snapdragon's Hexagon DSP through Qualcomm's QNN runtime
+    implementation 'com.qualcomm.qti:qnn-runtime:2.34.0'
+    implementation 'com.qualcomm.qti:qnn-litert-delegate:2.34.0'
 }

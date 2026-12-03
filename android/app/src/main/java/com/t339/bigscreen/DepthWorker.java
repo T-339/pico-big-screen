@@ -13,6 +13,8 @@ import org.tensorflow.lite.Tensor;
 import org.tensorflow.lite.gpu.GpuDelegate;
 import org.tensorflow.lite.nnapi.NnApiDelegate;
 
+import com.qualcomm.qti.QnnDelegate;
+
 import java.io.FileInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -101,6 +103,7 @@ final class DepthWorker implements Runnable {
             try { tfl.close(); } catch (Throwable ignored) {}
             if (delegate instanceof NnApiDelegate) ((NnApiDelegate) delegate).close();
             if (delegate instanceof GpuDelegate) ((GpuDelegate) delegate).close();
+            if (delegate instanceof QnnDelegate) ((QnnDelegate) delegate).close();
         }
 
         /** Fills the input from an sRGB byte picture, whatever the model's input type is. */
@@ -181,6 +184,7 @@ final class DepthWorker implements Runnable {
             if (e != null) e.close();
             else if (delegate instanceof NnApiDelegate) ((NnApiDelegate) delegate).close();
             else if (delegate instanceof GpuDelegate) ((GpuDelegate) delegate).close();
+            else if (delegate instanceof QnnDelegate) ((QnnDelegate) delegate).close();
             return null;
         }
     }
@@ -213,6 +217,37 @@ final class DepthWorker implements Runnable {
             plan.add(new String[]{"float on " + nt[0], "f", nt[0]});
         }
         report.append("NNAPI devices: ").append(devs.length() == 0 ? "none" : devs.toString().trim()).append("; ");
+        // Qualcomm's own runtime on the Hexagon DSP (the XR2's AI processor), 8-bit model only.
+        // If trying it ever crashes the app, a marker file left behind makes the next start skip it.
+        java.io.File marker = new java.io.File(context.getFilesDir(), "qnn_trying");
+        boolean crashedBefore = marker.exists();
+        if (crashedBefore) report.append("AI chip via Qualcomm: skipped (it crashed the app last time); ");
+        String[][] qnn = {{"AI chip via Qualcomm (unsigned)", "UNSIGNED"}, {"AI chip via Qualcomm (adaptive)", "ADAPTIVE"}};
+        if (!crashedBefore) try { marker.createNewFile(); } catch (Exception ignored) {}
+        for (String[] qv : qnn) {
+            if (!running || q8 == null || crashedBefore) break;
+            Engine e = null;
+            QnnDelegate d = null;
+            try {
+                QnnDelegate.Options o = new QnnDelegate.Options();
+                o.setBackendType(QnnDelegate.Options.BackendType.DSP_BACKEND);
+                o.setSkelLibraryDir(context.getApplicationInfo().nativeLibraryDir);
+                o.setDspOptions(QnnDelegate.Options.DspPerformanceMode.DSP_PERFORMANCE_SUSTAINED_HIGH_PERFORMANCE,
+                        qv[1].equals("UNSIGNED") ? QnnDelegate.Options.DspPdSession.DSP_PD_SESSION_UNSIGNED
+                                : QnnDelegate.Options.DspPdSession.DSP_PD_SESSION_ADAPTIVE);
+                o.setLogLevel(QnnDelegate.Options.LogLevel.LOG_LEVEL_WARN);
+                d = new QnnDelegate(o);
+                e = tryEngine(qv[0], q8, d, 2, test);
+            } catch (Throwable t) {
+                String m = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+                lastError = m.length() > 70 ? m.substring(0, 70) + "..." : m;
+                if (d != null) try { d.close(); } catch (Throwable ignored) {}
+            }
+            if (e != null) found.add(e);
+            report.append(qv[0]).append(": ").append(e == null ? "n/a (" + lastError + ")" : String.format("%.0f ms", e.ms)).append("; ");
+            if (e != null) break;   // one working DSP session is enough
+        }
+        if (!crashedBefore) marker.delete();
         plan.add(new String[]{"8-bit on CPU", "q", "cpu"});
         plan.add(new String[]{"CPU", "f", "cpu"});
         for (String[] p : plan) {
