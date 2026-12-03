@@ -16,6 +16,8 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -67,7 +69,7 @@ Java_com_t339_bigscreen_MainActivity_nativeUsbClosed(JNIEnv*, jclass) {
 // ---------------------------------------------------------------- AI 3D depth worker (DepthWorker.java)
 
 static const int kDepthSize = 256;
-static const int kRefinedW = 960, kRefinedH = 540;   // edge-aware depth, half the video size
+static const int kRefinedW = 640, kRefinedH = 360;   // edge-aware depth and the eye-shift maps (a third of the video size)
 static std::atomic<bool> g_depthWanted{false};
 static std::mutex g_smallMutex;
 static std::vector<uint8_t> g_small(kDepthSize * kDepthSize * 3);
@@ -111,6 +113,38 @@ Java_com_t339_bigscreen_DepthWorker_nativeSetDepth(JNIEnv* env, jclass, jfloatAr
     g_depthMs = g_depthMs * 0.9f + ms * 0.1f;
     g_depthSeq++;
     g_depthCount++;
+}
+
+// Lists the phone's NNAPI accelerators ("name|type", type 2 = CPU, 3 = GPU, 4 = accelerator) so the depth
+// worker can try each one by name. Uses dlopen so the app still starts if NNAPI is missing.
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_t339_bigscreen_DepthWorker_nativeNnapiDevices(JNIEnv* env, jclass) {
+    std::vector<std::string> out;
+    if (void* lib = dlopen("libneuralnetworks.so", RTLD_NOW)) {
+        auto count = (int (*)(uint32_t*))dlsym(lib, "ANeuralNetworks_getDeviceCount");
+        auto get = (int (*)(uint32_t, void**))dlsym(lib, "ANeuralNetworks_getDevice");
+        auto name = (int (*)(const void*, const char**))dlsym(lib, "ANeuralNetworksDevice_getName");
+        auto type = (int (*)(const void*, int32_t*))dlsym(lib, "ANeuralNetworksDevice_getType");
+        uint32_t n = 0;
+        if (count && get && name && type && count(&n) == 0) {
+            for (uint32_t i = 0; i < n; i++) {
+                void* d = nullptr;
+                const char* nm = nullptr;
+                int32_t t = 0;
+                if (get(i, &d) == 0 && name(d, &nm) == 0 && nm) {
+                    type(d, &t);
+                    out.push_back(std::string(nm) + "|" + std::to_string(t));
+                }
+            }
+        }
+    }
+    jobjectArray arr = env->NewObjectArray((jsize)out.size(), env->FindClass("java/lang/String"), nullptr);
+    for (size_t i = 0; i < out.size(); i++) {
+        jstring s = env->NewStringUTF(out[i].c_str());
+        env->SetObjectArrayElement(arr, (jsize)i, s);
+        env->DeleteLocalRef(s);
+    }
+    return arr;
 }
 
 // ---------------------------------------------------------------- phone cast (NetCast.java)
@@ -344,6 +378,8 @@ uniform sampler2D uGuide;        // AI 3D: the 256x256 picture that depth map wa
 uniform sampler2D uRefined;      // AI 3D: depth upscaled to follow the real picture's edges (uMode 3 makes it)
 uniform float uDepthAmount;      // AI 3D: shift per unit of depth, as a fraction of the width (0 = off)
 uniform float uConv;             // AI 3D: depth that sits on the screen; nearer pops out, further goes in
+uniform sampler2D uOffsets;      // AI 3D: per-eye sideways shift (R = left eye, G = right), made by uMode 4
+uniform float uMaxShift;         // AI 3D: largest shift either way (uOffsets 0..1 maps to -max..+max)
 uniform float uEye;              // -1 left eye, +1 right eye
 uniform int uOffsetX;            // x offset of this eye's half in the render target
 out vec4 outColor;
@@ -404,6 +440,31 @@ void main() {
         }
         outColor = vec4(sum / max(wsum, 1e-6), 0.0, 0.0, 1.0);
         return;
+    } else if (uMode == 4) {
+        // For each eye, find which part of the picture should appear at this spot. Several things can land
+        // on the same spot (an edge of the character and the background behind it): the nearest one wins,
+        // so the character's outline isn't doubled or torn.
+        vec2 uv = (vec2(p) + 0.5) / vec2(uTarget);
+        vec2 res = vec2(0.5);
+        const int N = 14;
+        float stepW = 2.0 * uMaxShift / float(N - 1);
+        for (int e = 0; e < 2; e++) {
+            float eye = e == 0 ? -1.0 : 1.0;
+            float best = 0.0, bestD = -1.0, bestErr = 1e9, fallback = 0.0;
+            for (int k = 0; k < N; k++) {
+                float cand = -uMaxShift + stepW * float(k);   // candidate: source = here + cand
+                float d = texture(uRefined, vec2(uv.x + cand, uv.y)).r;
+                float err = abs(cand - eye * (d - uConv) * uDepthAmount);   // that source is shown here if err ~ 0
+                if (err < stepW * 0.75) {
+                    if (d > bestD) { bestD = d; best = cand; }
+                } else if (err < bestErr) { bestErr = err; fallback = cand; }
+            }
+            if (bestD < 0.0) best = fallback;
+            best = eye * (texture(uRefined, vec2(uv.x + best, uv.y)).r - uConv) * uDepthAmount;   // polish
+            res[e] = clamp(best / uMaxShift * 0.5 + 0.5, 0.0, 1.0);
+        }
+        outColor = vec4(res, 0.0, 1.0);
+        return;
     } else {
         int px = p.x - uOffsetX;
         // Screen position (top-down), squeezed to keep the picture's own shape; black outside it.
@@ -420,8 +481,8 @@ void main() {
             // comes FROM (a few refining steps), so edges move cleanly instead of tearing or doubling.
             float x = (float(vx) + 0.5) / float(uVideo.x);
             float y = (float(vy) + 0.5) / float(uVideo.y);
-            float s = 0.0;
-            for (int i = 0; i < 4; i++) s = uEye * (texture(uRefined, vec2(x + s, y)).r - uConv) * uDepthAmount;
+            vec2 o = texture(uOffsets, vec2(x, y)).rg;
+            float s = ((uEye < 0.0 ? o.r : o.g) * 2.0 - 1.0) * uMaxShift;
             vx = int(floor((x + s) * float(uVideo.x)));
         }
         rgb = videoRGB(vx, vy);
@@ -523,7 +584,8 @@ struct App {
     int menuStickDir = 0;
 
     // GL
-    GLuint program = 0, fbo = 0, videoTex = 0, vao = 0, overlayTex = 0, depthTex = 0, guideTex = 0, refinedTex = 0;
+    GLuint program = 0, fbo = 0, videoTex = 0, vao = 0, overlayTex = 0, depthTex = 0, guideTex = 0, refinedTex = 0,
+           offsetsTex = 0;
     uint64_t depthSeq = 0;
     bool depthReady = false, stereoShown = false;
     int depthStatCount = 0;
@@ -870,6 +932,14 @@ bool initXr(App& a) {
     glGenTextures(1, &a.refinedTex);
     glBindTexture(GL_TEXTURE_2D, a.refinedTex);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, kRefinedW, kRefinedH);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glGenTextures(1, &a.offsetsTex);
+    glBindTexture(GL_TEXTURE_2D, a.offsetsTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG8, kRefinedW, kRefinedH);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1437,7 +1507,7 @@ void updateScreen(App& a) {
         std::string depthLine;
         {
             std::lock_guard<std::mutex> l(g_depthMutex);
-            char d[300];
+            char d[1200];
             snprintf(d, sizeof d, "\nAI 3D: %s, %.0f ms, %.1f depth maps/s", g_depthInfo.c_str(), g_depthMs, a.depthFps);
             depthLine = d;
         }
@@ -1522,32 +1592,42 @@ void updateScreen(App& a) {
     glUniform1i(glGetUniformLocation(prog, "uGuide"), 6);
     glActiveTexture(GL_TEXTURE0);
     if (stereo) {
-        // Pass 1: upscale the depth map so it follows the current picture's edges.
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.refinedTex, 0);
-        glViewport(0, 0, kRefinedW, kRefinedH);
-        glUniform1i(glGetUniformLocation(prog, "uMode"), 3);
-        glUniform2i(glGetUniformLocation(prog, "uTarget"), kRefinedW, kRefinedH);
-        glUniform1i(glGetUniformLocation(prog, "uOffsetX"), 0);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        // Pass 2: the two eyes, into the swapchain image.
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.images[idx].image, 0);
-        glUniform1i(glGetUniformLocation(prog, "uMode"), 0);
-        glUniform2i(glGetUniformLocation(prog, "uTarget"), a.screen.w, a.screen.h);
-        glActiveTexture(GL_TEXTURE7);
-        glBindTexture(GL_TEXTURE_2D, a.refinedTex);
-        glUniform1i(glGetUniformLocation(prog, "uRefined"), 7);
-        glActiveTexture(GL_TEXTURE0);
         // Strength is set in real-world terms: the far background never sits further behind the screen than
         // kAiFar of the gap between your eyes, whatever the screen size (more would make the eyes diverge).
         float conv = kAiPlaceConv[a.settings.aiPlace];
         float amount = kAiFar[a.settings.aiStrength] * 0.063f / (2.0f * conv * std::max(0.3f, a.settings.shape.width));
+        float maxShift = amount * std::max(conv, 1.0f - conv) + 1e-4f;
         glUniform1f(glGetUniformLocation(prog, "uConv"), conv);
+        glUniform1f(glGetUniformLocation(prog, "uDepthAmount"), amount);
+        glUniform1f(glGetUniformLocation(prog, "uMaxShift"), maxShift);
+        glViewport(0, 0, kRefinedW, kRefinedH);
+        glUniform2i(glGetUniformLocation(prog, "uTarget"), kRefinedW, kRefinedH);
+        glUniform1i(glGetUniformLocation(prog, "uOffsetX"), 0);
+        // Pass 1: upscale the depth map so it follows the current picture's edges.
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.refinedTex, 0);
+        glUniform1i(glGetUniformLocation(prog, "uMode"), 3);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        // Pass 2: work out each eye's sideways shift from it.
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.offsetsTex, 0);
+        glActiveTexture(GL_TEXTURE7);
+        glBindTexture(GL_TEXTURE_2D, a.refinedTex);
+        glUniform1i(glGetUniformLocation(prog, "uRefined"), 7);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform1i(glGetUniformLocation(prog, "uMode"), 4);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        // Pass 3: the two eyes, into the swapchain image.
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.images[idx].image, 0);
+        glUniform1i(glGetUniformLocation(prog, "uMode"), 0);
+        glUniform2i(glGetUniformLocation(prog, "uTarget"), a.screen.w, a.screen.h);
+        glActiveTexture(GL_TEXTURE8);
+        glBindTexture(GL_TEXTURE_2D, a.offsetsTex);
+        glUniform1i(glGetUniformLocation(prog, "uOffsets"), 8);
+        glActiveTexture(GL_TEXTURE0);
         // Left eye in the left half, right eye in the right half, each shifted by depth.
         for (int eye = 0; eye < 2; eye++) {
             glViewport(eye * a.screen.w, 0, a.screen.w, a.screen.h);
             glUniform1i(glGetUniformLocation(prog, "uOffsetX"), eye * a.screen.w);
             glUniform1f(glGetUniformLocation(prog, "uEye"), eye == 0 ? -1.0f : 1.0f);
-            glUniform1f(glGetUniformLocation(prog, "uDepthAmount"), amount);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
     } else {

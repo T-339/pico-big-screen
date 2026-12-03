@@ -54,5 +54,5 @@ find_package(OpenXR REQUIRED CONFIG)
 
 add_library(bigscreen SHARED main.cpp uvc_source.cpp)
 set_target_properties(bigscreen PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_link_libraries(bigscreen native_app_glue uvc turbojpeg OpenXR::openxr_loader EGL GLESv3 android log)
+target_link_libraries(bigscreen native_app_glue uvc turbojpeg OpenXR::openxr_loader EGL GLESv3 android log dl)
 target_link_options(bigscreen PRIVATE -u ANativeActivity_onCreate)

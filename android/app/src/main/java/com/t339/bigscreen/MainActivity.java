@@ -219,6 +219,7 @@ public class MainActivity extends NativeActivity {
               .append(" | classes: ").append(classes.toString().trim()).append('\n');
         }
         sb.append("USB: ").append(usbState).append('\n');
+        sb.append("Sound: ").append(AudioPassthrough.status).append('\n');
         nativeSetStatusText(sb.toString());
     }
 }

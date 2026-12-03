@@ -23,12 +23,17 @@ final class AudioPassthrough implements Runnable {
     private final Context context;
     private volatile boolean running;
     private Thread thread;
+    /** Shown on the info screen. */
+    static volatile String status = "not started";
 
     AudioPassthrough(Context context) { this.context = context; }
 
     synchronized void start() {
         if (running) return;
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            status = "no microphone permission";
+            return;
+        }
         running = true;
         thread = new Thread(this, "audio-passthrough");
         thread.setPriority(Thread.MAX_PRIORITY);
@@ -56,7 +61,7 @@ final class AudioPassthrough implements Runnable {
         AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         while (running) {
             AudioDeviceInfo usbIn = findUsbInput(am);
-            if (usbIn == null) { sleep(500); continue; }
+            if (usbIn == null) { status = "the capture card's sound input isn't showing up (try replugging it)"; sleep(500); continue; }
 
             AudioRecord rec = null;
             AudioTrack track = null;
@@ -85,13 +90,26 @@ final class AudioPassthrough implements Runnable {
                 Log.i(TAG, "Audio passthrough running from " + usbIn.getProductName());
 
                 short[] buf = new short[480 * 2]; // 10 ms stereo
+                String name = String.valueOf(usbIn.getProductName());
+                int peak = 0, chunks = 0;
+                status = "starting from " + name;
                 while (running) {
                     int n = rec.read(buf, 0, buf.length);
-                    if (n < 0) break;
+                    if (n < 0) { status = "card sound stopped (read error " + n + ")"; break; }
                     if (n > 0) track.write(buf, 0, n);
+                    for (int i = 0; i < n; i++) peak = Math.max(peak, Math.abs((int) buf[i]));
+                    if (++chunks >= 100) {   // once a second: show how loud the incoming sound is
+                        int pct = peak * 100 / 32768;
+                        status = "playing from " + name + ", level " + pct + "%"
+                                + (pct == 0 ? " (the card is sending silence: check the console's sound output / volume)" : "")
+                                + (rec.getRoutedDevice() != null && rec.getRoutedDevice().getId() != usbIn.getId()
+                                   ? " - WARNING: recording from " + rec.getRoutedDevice().getProductName() + " instead" : "");
+                        peak = 0; chunks = 0;
+                    }
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Audio passthrough error, retrying", e);
+                status = "error: " + e.getMessage() + " (retrying)";
                 sleep(1000);
             } finally {
                 if (rec != null) { try { rec.stop(); } catch (Exception ignored) {} rec.release(); }

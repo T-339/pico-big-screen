@@ -38,6 +38,7 @@ final class DepthWorker implements Runnable {
     static native boolean nativeDepthWanted();
     static native boolean nativeGetSmallFrame(byte[] rgb);   // SIZE*SIZE*3, sRGB, top-down
     static native void nativeSetDepth(float[] depth, float ms, String info);
+    static native String[] nativeNnapiDevices();   // "name|type" for each NNAPI device
 
     private final Context context;
     private volatile boolean running;
@@ -157,8 +158,11 @@ final class DepthWorker implements Runnable {
         }
     }
 
+    private String lastError = "";
+
     private Engine tryEngine(String name, MappedByteBuffer model, Delegate delegate, int threads, byte[] testPicture) {
-        if (model == null) return null;
+        lastError = "";
+        if (model == null) { lastError = "no model"; return null; }
         Engine e = null;
         try {
             e = new Engine(name, model, delegate, threads);
@@ -171,6 +175,9 @@ final class DepthWorker implements Runnable {
             return e;
         } catch (Throwable t) {
             Log.w(TAG, "Engine " + name + " unavailable: " + t);
+            String m = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            m = m.replace('\n', ' ');
+            lastError = m.length() > 70 ? m.substring(0, 70) + "..." : m;
             if (e != null) e.close();
             else if (delegate instanceof NnApiDelegate) ((NnApiDelegate) delegate).close();
             else if (delegate instanceof GpuDelegate) ((GpuDelegate) delegate).close();
@@ -193,25 +200,33 @@ final class DepthWorker implements Runnable {
         byte[] test = new byte[SIZE * SIZE * 3];
         for (int i = 0; i < test.length; i++) test[i] = (byte) ((i * 37) & 0xff);
         List<Engine> found = new ArrayList<>();
-        String[][] plan = {
-                // name, model, accelerator ("" = NNAPI's own choice, "cpu" = TFLite CPU)
-                {"8-bit on AI chip (DSP)", "q", "qti-dsp"},
-                {"8-bit on AI chip (HTA)", "q", "qti-hta"},
-                {"AI chip (DSP)", "f", "qti-dsp"},
-                {"8-bit on CPU", "q", "cpu"},
-                {"CPU", "f", "cpu"},
-        };
+        // Every NNAPI device the headset reports, except the GPU (that slows the headset's drawing).
+        List<String[]> plan = new ArrayList<>();
+        StringBuilder devs = new StringBuilder();
+        String[] list = new String[0];
+        try { list = nativeNnapiDevices(); } catch (Throwable ignored) {}
+        for (String d : list) {
+            String[] nt = d.split("\\|");
+            devs.append(nt[0]).append(' ');
+            if (nt.length > 1 && (nt[1].equals("3") || nt[1].equals("2"))) continue;   // GPU / NNAPI's own CPU
+            plan.add(new String[]{"8-bit on " + nt[0], "q", nt[0]});
+            plan.add(new String[]{"float on " + nt[0], "f", nt[0]});
+        }
+        report.append("NNAPI devices: ").append(devs.length() == 0 ? "none" : devs.toString().trim()).append("; ");
+        plan.add(new String[]{"8-bit on CPU", "q", "cpu"});
+        plan.add(new String[]{"CPU", "f", "cpu"});
         for (String[] p : plan) {
             if (!running) break;
             MappedByteBuffer m = p[1].equals("q") ? q8 : fp;
             Engine e = null;
-            if (p[2].equals("cpu")) e = tryEngine(p[0], m, null, 3, test);
+            if (p[2].equals("cpu")) e = tryEngine(p[0], m, null, 2, test);
             else if (m != null) {
                 NnApiDelegate d = safeNnapi(p[2], p[1].equals("f"));
                 if (d != null) e = tryEngine(p[0], m, d, 2, test);
-            }
+                else lastError = "delegate failed to start";
+            } else lastError = "no model";
             if (e != null) found.add(e);
-            report.append(p[0]).append(": ").append(e == null ? (m == null ? "no model" : "n/a") : String.format("%.0f ms", e.ms)).append("; ");
+            report.append(p[0]).append(": ").append(e == null ? "n/a (" + lastError + ")" : String.format("%.0f ms", e.ms)).append("; ");
         }
         Engine best = null;
         for (Engine e : found) if (best == null || e.ms < best.ms) best = e;
@@ -245,7 +260,7 @@ final class DepthWorker implements Runnable {
             nativeSetDepth(null, 0, "depth model failed to load (" + report + ")");
             return;
         }
-        String info = eng.name + " [tested: " + report.toString().replaceAll("; $", "") + "]";
+        String info = eng.name + "\n   tested: " + report.toString().replaceAll("; $", "");
 
         int n = SIZE * SIZE;
         byte[] rgb = new byte[n * 3];
