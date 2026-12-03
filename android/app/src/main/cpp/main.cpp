@@ -603,6 +603,9 @@ struct App {
     PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
     int slowSeconds = 0;
     float autoRate = 0;        // what Auto starts at (120 Hz for 60 fps video)
+    float ceiling = 0;         // Auto: highest rate the headset has managed without dropping frames (0 = untested)
+    float matchWant = 0;       // Auto: rate that suits the picture's own frame rate, and for how many seconds
+    int matchCount = 0;
     int64_t graceUntil = 0;    // don't judge dropped frames before this (start-up, AI 3D engine test)
     int64_t swapFormat = 0;
 
@@ -901,6 +904,9 @@ void applyRefresh(App& a) {
     a.slowSeconds = 0;
     a.refreshNote.clear();
     a.graceUntil = nowMs() + 20000;
+    a.ceiling = 0;
+    a.matchWant = 0;
+    a.matchCount = 0;
     if (!a.requestRate || a.rates.empty()) return;
     float want = a.settings.refresh == 0 ? a.autoRate : kRefreshHz[a.settings.refresh];
     float pick = 0;
@@ -1808,9 +1814,39 @@ void renderFrame(App& a, float dt) {
                     snprintf(n, sizeof n, " (lowered from %.0f Hz: frames were dropping)", a.refreshRate);
                     a.refreshNote = n;
                     a.refreshRate = lower;
+                    a.ceiling = lower;
                     LOGI("refresh lowered to %.0f Hz", lower);
                 }
                 a.slowSeconds = 0;
+            }
+        }
+        // Auto: match the refresh rate to the picture's own frame rate, so every frame is shown the same number
+        // of times (24 fps films look smooth at 72 Hz, 30 fps at 90 Hz, 60 fps at 120 Hz). Changes only after the
+        // frame rate has been steady for 3 seconds, and never above a rate where frames were dropping.
+        if (a.settings.refresh == 0 && a.requestRate && !a.rates.empty() && nowMs() > a.graceUntil) {
+            bool netNow = netActive();
+            float fps = netNow ? a.netFps : (uvcsrc::status() == uvcsrc::Status::Streaming ? a.cardFps : 0);
+            float want = 0;
+            std::vector<float> sorted = a.rates;
+            std::sort(sorted.begin(), sorted.end());
+            if (fps > 45) want = a.autoRate;
+            else if (fps > 10) {
+                for (float r : sorted) {
+                    float k = r / fps;
+                    if (k >= 2 && std::fabs(k - std::round(k)) < 0.08f && (a.ceiling == 0 || r <= a.ceiling + 1)) { want = r; break; }
+                }
+            }
+            if (want > 0 && a.ceiling > 0 && want > a.ceiling + 1) want = a.ceiling;
+            if (want != a.matchWant) { a.matchWant = want; a.matchCount = 0; }
+            else if (want > 0 && ++a.matchCount == 3 && std::fabs(want - a.refreshRate) > 1 &&
+                     XR_SUCCEEDED(a.requestRate(a.session, want))) {
+                char n[96];
+                snprintf(n, sizeof n, " (matched to the picture's %.0f fps)", fps);
+                a.refreshNote = n;
+                a.refreshRate = want;
+                a.slowSeconds = 0;
+                a.graceUntil = nowMs() + 5000;
+                LOGI("refresh matched to %.0f Hz for %.1f fps", want, fps);
             }
         }
         a.statCardFrames = cf;
