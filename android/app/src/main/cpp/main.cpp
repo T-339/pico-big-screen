@@ -229,6 +229,12 @@ Java_com_t339_bigscreen_NetCast_nativeNetStatus(JNIEnv* env, jclass, jstring tex
     g_netConnected = connected != JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jfloat JNICALL
+Java_com_t339_bigscreen_NetCast_nativeNetDelayMs(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> l(g_netMutex);
+    return g_netDelayMs;
+}
+
 // The phone counts as the video source while it's connected and sent a picture in the last 1.5 s.
 static bool netActive() { return g_netConnected.load() && nowMs() - g_netLastMs.load() < 1500; }
 
@@ -323,6 +329,7 @@ struct Look {
 struct Settings : Look {
     int passthrough = 0;   // 0 off, 1 on
     int refresh = 0;       // 0 auto, 1 = 120 Hz, 2 = 90 Hz, 3 = 72 Hz
+    int cropBars = 1;      // 1 = cut off black bars (letterboxed films) automatically
     Look profiles[3];
     bool profSet[3] = {false, false, false};
 };
@@ -350,7 +357,7 @@ void sanitize(Look& l) {
 void saveSettings(const Settings& s) {
     FILE* f = fopen(g_settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "v5 %d %d\n", s.passthrough, s.refresh);
+    fprintf(f, "v6 %d %d %d\n", s.passthrough, s.refresh, s.cropBars);
     writeLook(f, s);
     for (int i = 0; i < 3; i++) {
         fprintf(f, "%d ", s.profSet[i] ? 1 : 0);
@@ -364,12 +371,14 @@ void loadSettings(Settings& s) {
     if (!f) return;
     char ver[8] = {0};
     Settings t;
-    bool v4 = false, v5 = false;
+    bool v4 = false, v5 = false, v6 = false;
     if (fscanf(f, "%7s", ver) == 1 &&
-        ((v5 = strcmp(ver, "v5") == 0) || (v4 = strcmp(ver, "v4") == 0) || strcmp(ver, "v3") == 0) &&
-        fscanf(f, "%d", &t.passthrough) == 1 && (!v5 || fscanf(f, "%d", &t.refresh) == 1) &&
-        readLook(f, t, v4 || v5)) {
-        v4 = v4 || v5;
+        ((v6 = strcmp(ver, "v6") == 0) || (v5 = strcmp(ver, "v5") == 0) || (v4 = strcmp(ver, "v4") == 0) ||
+         strcmp(ver, "v3") == 0) &&
+        fscanf(f, "%d", &t.passthrough) == 1 && (!(v5 || v6) || fscanf(f, "%d", &t.refresh) == 1) &&
+        (!v6 || fscanf(f, "%d", &t.cropBars) == 1) && readLook(f, t, v4 || v5 || v6)) {
+        v4 = v4 || v5 || v6;
+        t.cropBars = t.cropBars ? 1 : 0;
         t.refresh = std::max(0, std::min(3, t.refresh));
         for (int i = 0; i < 3; i++) {
             int set = 0;
@@ -407,7 +416,8 @@ uniform highp sampler2D uV;
 uniform highp sampler2D uOverlay;
 uniform int uPlanar;      // 1 = planes: decoded MJPEG (full-range BT.601) or phone cast (uLimited)
 uniform int uLimited;     // planes are limited-range BT.709 (phone cast)
-uniform vec2 uFit;        // share of the screen the picture fills (letterboxing for non-16:9 sources)
+uniform vec2 uFit;        // share of the screen the picture fills (unused: the screen takes the picture's shape)
+uniform vec4 uCrop;       // part of the picture to show (x0, y0, x1, y1): black bars cut off
 uniform ivec2 uChroma;
 uniform ivec2 uVideo;
 uniform ivec2 uTarget;
@@ -512,6 +522,7 @@ void main() {
         // Screen position (top-down), squeezed to keep the picture's own shape; black outside it.
         vec2 t = (vec2(float(px), float(uTarget.y - 1 - p.y)) + 0.5) / vec2(uTarget);
         t = (t - 0.5) / uFit + 0.5;
+        t = mix(uCrop.xy, uCrop.zw, t);
         if (t.x < 0.0 || t.x >= 1.0 || t.y < 0.0 || t.y >= 1.0) {
             outColor = vec4(0.0, 0.0, 0.0, 1.0);
             return;
@@ -575,7 +586,7 @@ struct Hand {
 };
 
 enum MenuItem {
-    M_GAME, M_SHAPE, M_ROTATE, M_GLOW, M_PASSTHROUGH, M_3D, M_AI, M_AIPLACE, M_SWAP, M_SHARPEN, M_SCANLINES, M_REFRESH,
+    M_GAME, M_SHAPE, M_ROTATE, M_GLOW, M_PASSTHROUGH, M_3D, M_AI, M_AIPLACE, M_SWAP, M_SHARPEN, M_SCANLINES, M_REFRESH, M_CROP,
     M_LOAD1, M_LOAD2, M_LOAD3, M_SAVE1, M_SAVE2, M_SAVE3, M_INFO, M_CLOSE, M_COUNT
 };
 
@@ -603,6 +614,9 @@ struct App {
     PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
     int slowSeconds = 0;
     float autoRate = 0;        // what Auto starts at (120 Hz for 60 fps video)
+    float crop[4] = {0, 0, 1, 1};   // shown part of the picture (x0, y0, x1, y1, top-down), black bars cut off
+    float cropCand[4] = {0, 0, 1, 1};
+    int cropCount = 0, cropCheck = 0, lastCropW = 0, lastCropH = 0;
     float ceiling = 0;         // Auto: highest rate the headset has managed without dropping frames (0 = untested)
     float matchWant = 0;       // Auto: rate that suits the picture's own frame rate, and for how many seconds
     int matchCount = 0;
@@ -996,7 +1010,7 @@ bool initXr(App& a) {
     if (!makeSwapchain(a, a.screen, 1920, 1080)) return false;
     makeSwapchain(a, a.stereoSc, 3840, 1080);
     makeSwapchain(a, a.glowSc, 96, 54);
-    makeSwapchain(a, a.menuSc, 1024, 880);
+    makeSwapchain(a, a.menuSc, 1024, 912);
 
     glGenTextures(1, &a.depthTex);
     glBindTexture(GL_TEXTURE_2D, a.depthTex);
@@ -1205,6 +1219,7 @@ void menuActivate(App& a, int dir) {
         case M_SHARPEN: cyc(s.sharpen, 3); a.screenDirty = true; break;
         case M_SCANLINES: cyc(s.scanlines, 2); a.screenDirty = true; break;
         case M_REFRESH: cyc(s.refresh, 4); applyRefresh(a); break;
+        case M_CROP: cyc(s.cropBars, 2); a.crop[0] = a.crop[1] = 0; a.crop[2] = a.crop[3] = 1; a.screenDirty = true; break;
         case M_LOAD1: case M_LOAD2: case M_LOAD3: {
             int i = a.menuSel - M_LOAD1;
             if (!s.profSet[i]) { showToast(a, "Profile " + std::to_string(i + 1) + " is empty"); return; }
@@ -1348,6 +1363,69 @@ inline void planarToRgb(bool limited, float Y, float U, float V, float rgb[3]) {
     }
 }
 
+// ---- black bars (letterboxed films): find them and cut them off ----
+
+// Brightness (0..255) of one pixel of the latest frame.
+inline int lumaAt(const uvcsrc::Frame& f, int x, int y) {
+    if (f.format == uvcsrc::Format::YUY2) return f.data[((size_t)y * f.width + x) * 2];
+    return f.data[(size_t)y * f.width + x];
+}
+
+// Looks for even black bars top+bottom and/or left+right. Changes the crop only when the same result has
+// been seen for about 2 seconds, and ignores dark scenes and one-sided results (e.g. subtitles in a bar).
+void detectBars(App& a) {
+    const uvcsrc::Frame& f = a.frame;
+    if (f.width < 64 || f.height < 64 || f.data.empty()) return;
+    bool limited = f.format == uvcsrc::Format::YUY2 || f.limited;
+    int thr = limited ? 32 : 18;
+    auto rowLit = [&](int y) {
+        int n = 0;
+        for (int i = 0; i < 64; i++) if (lumaAt(f, (int)((i + 0.5f) * f.width / 64), y) > thr && ++n >= 3) return true;
+        return false;
+    };
+    int top = 0, bot = f.height - 1;
+    while (top < f.height / 2 && !rowLit(top)) top++;
+    while (bot > f.height / 2 && !rowLit(bot)) bot--;
+    auto colLit = [&](int x) {
+        int n = 0;
+        for (int i = 0; i < 48; i++) {
+            int y = top + (int)((i + 0.5f) * (bot - top + 1) / 48);
+            if (lumaAt(f, x, y) > thr && ++n >= 3) return true;
+        }
+        return false;
+    };
+    int left = 0, right = f.width - 1;
+    while (left < f.width / 2 && !colLit(left)) left++;
+    while (right > f.width / 2 && !colLit(right)) right--;
+    int barT = top, barB = f.height - 1 - bot, barL = left, barR = f.width - 1 - right;
+    // Most of the frame dark (a night scene, a fade): no decision.
+    if (bot - top < f.height * 0.4f || right - left < f.width * 0.4f) return;
+    float c[4] = {0, 0, 1, 1};
+    // Only even, matching bars count; small ones (under 2%) are ignored.
+    if (std::abs(barT - barB) <= f.height * 0.03f + 4 && std::min(barT, barB) > f.height * 0.02f) {
+        int b = std::min(barT, barB) + 2;
+        c[1] = (float)b / f.height; c[3] = 1.0f - (float)b / f.height;
+    } else if (std::max(barT, barB) > f.height * 0.02f && std::min(barT, barB) <= f.height * 0.02f) {
+        return;   // one-sided (subtitles, a dark sky): keep what we have
+    }
+    if (std::abs(barL - barR) <= f.width * 0.03f + 4 && std::min(barL, barR) > f.width * 0.02f) {
+        int b = std::min(barL, barR) + 2;
+        c[0] = (float)b / f.width; c[2] = 1.0f - (float)b / f.width;
+    } else if (std::max(barL, barR) > f.width * 0.02f && std::min(barL, barR) <= f.width * 0.02f) {
+        return;
+    }
+    bool same = true;
+    for (int i = 0; i < 4; i++) same = same && std::fabs(c[i] - a.cropCand[i]) < 0.01f;
+    if (!same) { std::copy(c, c + 4, a.cropCand); a.cropCount = 0; return; }
+    bool differs = false;
+    for (int i = 0; i < 4; i++) differs = differs || std::fabs(c[i] - a.crop[i]) > 0.005f;
+    if (differs && ++a.cropCount >= 8) {   // checked every ~4 frames: about 0.5-1 s of the same answer
+        std::copy(c, c + 4, a.crop);
+        a.cropCount = 0;
+        a.screenDirty = true;
+    }
+}
+
 void computeAverages(App& a) {
     const uvcsrc::Frame& f = a.frame;
     if (f.width <= 0) return;
@@ -1357,8 +1435,10 @@ void computeAverages(App& a) {
             const int S = 3;
             for (int sy = 0; sy < S; sy++)
                 for (int sx = 0; sx < S; sx++) {
-                    int x = (int)((gx + (sx + 0.5f) / S) * f.width / App::kAvgW);
-                    int y = (int)((gy + (sy + 0.5f) / S) * f.height / App::kAvgH);
+                    float u = (gx + (sx + 0.5f) / S) / App::kAvgW, v = (gy + (sy + 0.5f) / S) / App::kAvgH;
+                    if (a.settings.cropBars) { u = a.crop[0] + u * (a.crop[2] - a.crop[0]); v = a.crop[1] + v * (a.crop[3] - a.crop[1]); }
+                    int x = std::min(f.width - 1, (int)(u * f.width));
+                    int y = std::min(f.height - 1, (int)(v * f.height));
                     float Y, U, V;
                     if (f.format == uvcsrc::Format::YUY2) {
                         const uint8_t* px = f.data.data() + ((size_t)y * f.width + (x & ~1)) * 2;
@@ -1550,6 +1630,11 @@ void updateScreen(App& a) {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             a.haveVideo = true;
             a.statUploads++;
+            if (a.videoW != a.lastCropW || a.videoH != a.lastCropH) {   // new source or size: start uncropped
+                a.crop[0] = a.crop[1] = 0; a.crop[2] = a.crop[3] = 1;
+                a.lastCropW = a.videoW; a.lastCropH = a.videoH;
+            }
+            if (a.settings.cropBars && (++a.cropCheck % 4) == 0) detectBars(a);
             if (a.settings.glow > 0 && (++a.glowCounter % 2) == 0) computeAverages(a);
             if (aiActive(a)) publishSmallFrame(a);
         }
@@ -1656,13 +1741,12 @@ void updateScreen(App& a) {
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(glGetUniformLocation(prog, "uPlanar"), a.planar ? 1 : 0);
     glUniform1i(glGetUniformLocation(prog, "uLimited"), a.planar && a.planarLimited ? 1 : 0);
-    {
-        float va = a.videoH > 0 ? (float)a.videoW / a.videoH : 16.0f / 9.0f;
-        float sa = (float)a.screen.w / a.screen.h;
-        if (std::fabs(va - sa) < 0.02f || !showVideo) glUniform2f(glGetUniformLocation(prog, "uFit"), 1.0f, 1.0f);
-        else if (va > sa) glUniform2f(glGetUniformLocation(prog, "uFit"), 1.0f, sa / va);
-        else glUniform2f(glGetUniformLocation(prog, "uFit"), va / sa, 1.0f);
-    }
+    // The screen itself takes the picture's shape (see the layers), so the picture always fills it.
+    glUniform2f(glGetUniformLocation(prog, "uFit"), 1.0f, 1.0f);
+    if (showVideo && a.settings.cropBars)
+        glUniform4f(glGetUniformLocation(prog, "uCrop"), a.crop[0], a.crop[1], a.crop[2], a.crop[3]);
+    else
+        glUniform4f(glGetUniformLocation(prog, "uCrop"), 0, 0, 1, 1);
     glUniform2i(glGetUniformLocation(prog, "uChroma"), a.chromaW, a.chromaH);
     glUniform2i(glGetUniformLocation(prog, "uVideo"), a.videoW, a.videoH);
     glUniform2i(glGetUniformLocation(prog, "uTarget"), a.screen.w, a.screen.h);
@@ -1755,6 +1839,7 @@ void updateMenu(App& a) {
     lines[M_SWAP] = std::string("Swap 3D eyes:  ") + (s.swapEyes ? "On" : "Off");
     lines[M_SHARPEN] = std::string("Sharpen:  ") + kSharpenNames[s.sharpen];
     lines[M_SCANLINES] = std::string("Scanlines:  ") + (s.scanlines ? "On" : "Off");
+    lines[M_CROP] = std::string("Crop black bars:  ") + (s.cropBars ? "Auto" : "Off");
     lines[M_REFRESH] = std::string("Refresh rate:  ") + kRefreshNames[s.refresh] +
                        (s.refresh == 0 && a.refreshRate > 0 ? " (now " + std::to_string((int)a.refreshRate) + " Hz)" : "");
     for (int i = 0; i < 3; i++) { lines[M_LOAD1 + i] = prof(i, false); lines[M_SAVE1 + i] = prof(i, true); }
@@ -1876,6 +1961,8 @@ void renderFrame(App& a, float dt) {
         if (a.screen.hasImage && a.anchored) {
             const ScreenShape& s = a.settings.shape;
             float aspect = (float)a.videoW / (float)a.videoH;
+            if (a.settings.cropBars && a.haveVideo && !a.showInfo)
+                aspect *= (a.crop[2] - a.crop[0]) / std::max(0.1f, a.crop[3] - a.crop[1]);
             float height = s.width / aspect;
             float radius = s.curve > 0.02f ? s.distance / s.curve : 0;
             float angle = radius > 0 ? s.width / radius : 0;

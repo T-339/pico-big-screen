@@ -38,6 +38,7 @@ final class NetCast {
     static native void nativeNetFrame(ByteBuffer y, ByteBuffer u, ByteBuffer v, int width, int height,
                                       int yStride, int uvStride, int uvPixelStride, long ptsUs);
     static native void nativeNetStatus(String text, boolean connected);
+    static native float nativeNetDelayMs();   // how far the picture is held back (the smoothing buffer)
 
     private final Context context;
     private volatile boolean running;
@@ -121,7 +122,7 @@ final class NetCast {
     private void serve(Socket s) {
         String who = s.getInetAddress().getHostAddress();
         MediaCodec decoder = null;
-        AudioTrack track = null;
+        SoundPlayer sound = null;
         Thread outThread = null;
         final boolean[] stopOut = {false};
         try {
@@ -165,8 +166,8 @@ final class NetCast {
                         }
                     }
                 } else if (type == 3) {
-                    if (track == null) track = makeTrack();
-                    if (track != null) track.write(buf, 0, len, AudioTrack.WRITE_NON_BLOCKING);
+                    if (sound == null) sound = new SoundPlayer();
+                    sound.add(java.util.Arrays.copyOf(buf, len));
                 } else if (type == 4) {
                     break;
                 }
@@ -177,7 +178,7 @@ final class NetCast {
             stopOut[0] = true;
             if (outThread != null) try { outThread.join(500); } catch (InterruptedException ignored) {}
             if (decoder != null) { try { decoder.stop(); } catch (Exception ignored) {} decoder.release(); }
-            if (track != null) { try { track.stop(); } catch (Exception ignored) {} track.release(); }
+            if (sound != null) sound.stop();
             closeQuietly(s);
             if (client == s) {
                 client = null;
@@ -247,24 +248,77 @@ final class NetCast {
         }
     }
 
-    private static AudioTrack makeTrack() {
-        try {
-            int min = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-            AudioTrack t = new AudioTrack.Builder()
-                    .setAudioAttributes(new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
-                    .setAudioFormat(new AudioFormat.Builder().setSampleRate(48000)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(Math.max(min, 48000 * 4 / 10))   // ~100 ms
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                    .build();
-            t.play();
-            return t;
-        } catch (Exception e) {
-            Log.w(TAG, "audio", e);
-            return null;
+    /**
+     * Plays the phone's sound from its own thread with a small buffer, so Wi-Fi bursts and gaps don't
+     * stutter. The buffer is kept at about the picture's smoothing delay, so sound and picture stay in step.
+     */
+    private static final class SoundPlayer implements Runnable {
+        private static final int BYTES_PER_MS = 48 * 4;   // 48 kHz, stereo, 16-bit
+        private final java.util.ArrayDeque<byte[]> queue = new java.util.ArrayDeque<>();
+        private int queuedBytes;
+        private volatile boolean running = true;
+        private final Thread thread = new Thread(this, "cast-sound");
+
+        SoundPlayer() { thread.start(); }
+
+        synchronized void add(byte[] chunk) {
+            queue.add(chunk);
+            queuedBytes += chunk.length;
+            notifyAll();
+        }
+
+        void stop() {
+            running = false;
+            synchronized (this) { notifyAll(); }
+            try { thread.join(500); } catch (InterruptedException ignored) {}
+        }
+
+        @Override public void run() {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
+            AudioTrack t;
+            try {
+                int min = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                t = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+                        .setAudioFormat(new AudioFormat.Builder().setSampleRate(48000)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                        .setBufferSizeInBytes(Math.max(min, 40 * BYTES_PER_MS))
+                        .build();
+                t.play();
+            } catch (Exception e) {
+                Log.w(TAG, "audio", e);
+                return;
+            }
+            boolean buffering = true;
+            try {
+                while (running) {
+                    byte[] chunk;
+                    synchronized (this) {
+                        // Hold back about as much as the picture is held back (minus the track's own ~40 ms).
+                        int targetMs = (int) Math.max(30, nativeNetDelayMs() - 30);
+                        int haveMs = queuedBytes / BYTES_PER_MS;
+                        if (buffering && haveMs < targetMs) { wait(10); continue; }
+                        buffering = false;
+                        // Too far behind (e.g. after a Wi-Fi stall): skip ahead so sound doesn't lag the picture.
+                        while (queuedBytes / BYTES_PER_MS > targetMs + 150 && queue.size() > 1) queuedBytes -= queue.poll().length;
+                        chunk = queue.poll();
+                        if (chunk == null) {   // ran dry: build the buffer back up before playing again
+                            buffering = true;
+                            wait(10);
+                            continue;
+                        }
+                        queuedBytes -= chunk.length;
+                    }
+                    t.write(chunk, 0, chunk.length);   // blocks: plays in real time
+                }
+            } catch (InterruptedException ignored) {
+            } finally {
+                try { t.stop(); } catch (Exception ignored) {}
+                t.release();
+            }
         }
     }
 }
