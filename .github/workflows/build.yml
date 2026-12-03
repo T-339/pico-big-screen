@@ -47,6 +47,12 @@ jobs:
           unzip -o -q midas.zip -d midas
           mkdir -p android/app/src/main/assets
           cp "$(find midas -name '*.tflite' | head -1)" android/app/src/main/assets/midas.tflite
+          # 8-bit version for the Snapdragon's AI processor (optional: the app copes without it)
+          for v in w8a8 w8a16; do
+            if curl -fsSL -o midas_q.zip "https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/midas/releases/v0.65.0/midas-tflite-$v.zip"; then
+              unzip -o -q midas_q.zip -d midas_q && cp "$(find midas_q -name '*.tflite' | head -1)" android/app/src/main/assets/midas_q.tflite && echo "8-bit model: $v" && break
+            fi
+          done
           ls -la android/app/src/main/assets
 
       - name: Build

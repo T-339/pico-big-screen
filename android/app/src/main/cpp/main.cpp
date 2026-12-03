@@ -67,6 +67,7 @@ Java_com_t339_bigscreen_MainActivity_nativeUsbClosed(JNIEnv*, jclass) {
 // ---------------------------------------------------------------- AI 3D depth worker (DepthWorker.java)
 
 static const int kDepthSize = 256;
+static const int kRefinedW = 960, kRefinedH = 540;   // edge-aware depth, half the video size
 static std::atomic<bool> g_depthWanted{false};
 static std::mutex g_smallMutex;
 static std::vector<uint8_t> g_small(kDepthSize * kDepthSize * 3);
@@ -77,6 +78,9 @@ static uint64_t g_depthSeq = 0;
 static float g_depthMs = 0;
 static std::string g_depthInfo = "not started";
 static int g_depthCount = 0;
+// The small picture each depth map was made from: guides the edge-aware upscaling of the depth.
+static std::vector<uint8_t> g_workerGuide(kDepthSize * kDepthSize * 3);   // worker thread only
+static std::vector<uint8_t> g_guide(kDepthSize * kDepthSize * 3);         // under g_depthMutex
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_t339_bigscreen_DepthWorker_nativeDepthWanted(JNIEnv*, jclass) {
@@ -88,6 +92,7 @@ Java_com_t339_bigscreen_DepthWorker_nativeGetSmallFrame(JNIEnv* env, jclass, jby
     std::lock_guard<std::mutex> l(g_smallMutex);
     if (!g_smallNew) return JNI_FALSE;
     env->SetByteArrayRegion(rgb, 0, (jsize)g_small.size(), (const jbyte*)g_small.data());
+    g_workerGuide = g_small;
     g_smallNew = false;
     return JNI_TRUE;
 }
@@ -102,6 +107,7 @@ Java_com_t339_bigscreen_DepthWorker_nativeSetDepth(JNIEnv* env, jclass, jfloatAr
     }
     if (!depth) return;
     env->GetFloatArrayRegion(depth, 0, (jsize)g_depth.size(), g_depth.data());
+    g_guide = g_workerGuide;
     g_depthMs = g_depthMs * 0.9f + ms * 0.1f;
     g_depthSeq++;
     g_depthCount++;
@@ -173,6 +179,7 @@ struct Look {
     int scanlines = 0;     // 0 off, 1 on
     int rotate = 0;        // 0 none, 1 = 90 degrees, 2 = 270 degrees (vertical "TATE" games)
     int aiStrength = 1;    // 0 low, 1 medium, 2 high
+    int aiPlace = 1;       // AI 3D: 0 into the screen, 1 balanced, 2 pop out
 };
 
 struct Settings : Look {
@@ -184,12 +191,13 @@ struct Settings : Look {
 std::string g_settingsPath;
 
 void writeLook(FILE* f, const Look& l) {
-    fprintf(f, "%f %f %f %d %d %d %d %d %d %d\n", l.shape.distance, l.shape.width, l.shape.curve, l.glow, l.mode3d,
-            l.swapEyes, l.sharpen, l.scanlines, l.rotate, l.aiStrength);
+    fprintf(f, "%f %f %f %d %d %d %d %d %d %d %d\n", l.shape.distance, l.shape.width, l.shape.curve, l.glow, l.mode3d,
+            l.swapEyes, l.sharpen, l.scanlines, l.rotate, l.aiStrength, l.aiPlace);
 }
-bool readLook(FILE* f, Look& l) {
-    return fscanf(f, "%f %f %f %d %d %d %d %d %d %d", &l.shape.distance, &l.shape.width, &l.shape.curve, &l.glow,
-                  &l.mode3d, &l.swapEyes, &l.sharpen, &l.scanlines, &l.rotate, &l.aiStrength) == 10;
+bool readLook(FILE* f, Look& l, bool v4) {
+    if (fscanf(f, "%f %f %f %d %d %d %d %d %d %d", &l.shape.distance, &l.shape.width, &l.shape.curve, &l.glow,
+               &l.mode3d, &l.swapEyes, &l.sharpen, &l.scanlines, &l.rotate, &l.aiStrength) != 10) return false;
+    return !v4 || fscanf(f, "%d", &l.aiPlace) == 1;
 }
 void sanitize(Look& l) {
     l.glow = std::max(0, std::min(3, l.glow));
@@ -197,12 +205,13 @@ void sanitize(Look& l) {
     l.sharpen = std::max(0, std::min(2, l.sharpen));
     l.rotate = std::max(0, std::min(2, l.rotate));
     l.aiStrength = std::max(0, std::min(2, l.aiStrength));
+    l.aiPlace = std::max(0, std::min(2, l.aiPlace));
 }
 
 void saveSettings(const Settings& s) {
     FILE* f = fopen(g_settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "v3 %d\n", s.passthrough);
+    fprintf(f, "v4 %d\n", s.passthrough);
     writeLook(f, s);
     for (int i = 0; i < 3; i++) {
         fprintf(f, "%d ", s.profSet[i] ? 1 : 0);
@@ -216,11 +225,12 @@ void loadSettings(Settings& s) {
     if (!f) return;
     char ver[8] = {0};
     Settings t;
-    if (fscanf(f, "%7s", ver) == 1 && strcmp(ver, "v3") == 0 && fscanf(f, "%d", &t.passthrough) == 1 &&
-        readLook(f, t)) {
+    bool v4 = false;
+    if (fscanf(f, "%7s", ver) == 1 && ((v4 = strcmp(ver, "v4") == 0) || strcmp(ver, "v3") == 0) &&
+        fscanf(f, "%d", &t.passthrough) == 1 && readLook(f, t, v4)) {
         for (int i = 0; i < 3; i++) {
             int set = 0;
-            if (fscanf(f, "%d", &set) == 1 && readLook(f, t.profiles[i])) t.profSet[i] = set != 0;
+            if (fscanf(f, "%d", &set) == 1 && readLook(f, t.profiles[i], v4)) t.profSet[i] = set != 0;
         }
         sanitize(t);
         for (auto& p : t.profiles) sanitize(p);
@@ -260,8 +270,11 @@ uniform int uMode;        // 0 = video, 2 = status text image
 uniform int uLinearize;   // swapchain is sRGB: output linear values
 uniform float uSharpen;   // 0 = off
 uniform float uScanlines; // 0 = off, else strength
-uniform highp sampler2D uDepth;  // AI 3D: 0 = far .. 1 = near
-uniform float uDepthAmount;      // AI 3D: max shift as a fraction of the width (0 = off)
+uniform highp sampler2D uDepth;  // AI 3D: 256x256 depth map from the model, 0 = far .. 1 = near
+uniform sampler2D uGuide;        // AI 3D: the 256x256 picture that depth map was made from
+uniform sampler2D uRefined;      // AI 3D: depth upscaled to follow the real picture's edges (uMode 3 makes it)
+uniform float uDepthAmount;      // AI 3D: shift per unit of depth, as a fraction of the width (0 = off)
+uniform float uConv;             // AI 3D: depth that sits on the screen; nearer pops out, further goes in
 uniform float uEye;              // -1 left eye, +1 right eye
 uniform int uOffsetX;            // x offset of this eye's half in the render target
 out vec4 outColor;
@@ -293,15 +306,41 @@ void main() {
     vec3 rgb;
     if (uMode == 2) {
         rgb = texelFetch(uOverlay, ivec2(p.x, uTarget.y - 1 - p.y), 0).rgb;
+    } else if (uMode == 3) {
+        // Edge-aware ("joint bilateral") upscaling of the depth map: each pixel takes the depth of nearby
+        // map cells whose colour matches its own, so depth edges snap to the real edges in the picture.
+        // Rows here run top-down, like the depth map.
+        vec2 uv = (vec2(p) + 0.5) / vec2(uTarget);
+        vec3 c = videoRGB(int(uv.x * float(uVideo.x)), int(uv.y * float(uVideo.y)));
+        vec2 g = uv * 256.0 - 0.5;
+        vec2 g0 = floor(g);
+        float sum = 0.0, wsum = 0.0;
+        for (int j = -1; j <= 2; j++) {
+            for (int i = -1; i <= 2; i++) {
+                ivec2 q = clamp(ivec2(g0) + ivec2(i, j), ivec2(0), ivec2(255));
+                float d = texelFetch(uDepth, q, 0).r;
+                vec3 gc = texelFetch(uGuide, q, 0).rgb;
+                vec2 dd = g - vec2(q);
+                vec3 dc = c - gc;
+                float w = exp(-dot(dd, dd) * 0.5) * (exp(-dot(dc, dc) * 60.0) + 0.002);
+                sum += d * w;
+                wsum += w;
+            }
+        }
+        outColor = vec4(sum / max(wsum, 1e-6), 0.0, 0.0, 1.0);
+        return;
     } else {
         int px = p.x - uOffsetX;
         int vx = px * uVideo.x / uTarget.x;
         int vy = (uTarget.y - 1 - p.y) * uVideo.y / uTarget.y;   // video rows go top-down
         if (uDepthAmount > 0.0) {
-            // Shift each pixel sideways by its depth: near things move apart between the eyes and pop out.
-            vec2 uv = vec2((float(vx) + 0.5) / float(uVideo.x), (float(vy) + 0.5) / float(uVideo.y));
-            float d = texture(uDepth, uv).r - 0.5;
-            vx += int(floor(uEye * d * uDepthAmount * float(uVideo.x) + 0.5));
+            // Each eye sees the picture shifted sideways by depth. Look up the depth where the shifted pixel
+            // comes FROM (a few refining steps), so edges move cleanly instead of tearing or doubling.
+            float x = (float(vx) + 0.5) / float(uVideo.x);
+            float y = (float(vy) + 0.5) / float(uVideo.y);
+            float s = 0.0;
+            for (int i = 0; i < 4; i++) s = uEye * (texture(uRefined, vec2(x + s, y)).r - uConv) * uDepthAmount;
+            vx = int(floor((x + s) * float(uVideo.x)));
         }
         rgb = videoRGB(vx, vy);
         if (uSharpen > 0.0) {
@@ -351,7 +390,7 @@ struct Hand {
 };
 
 enum MenuItem {
-    M_GAME, M_SHAPE, M_ROTATE, M_GLOW, M_PASSTHROUGH, M_3D, M_AI, M_SWAP, M_SHARPEN, M_SCANLINES,
+    M_GAME, M_SHAPE, M_ROTATE, M_GLOW, M_PASSTHROUGH, M_3D, M_AI, M_AIPLACE, M_SWAP, M_SHARPEN, M_SCANLINES,
     M_LOAD1, M_LOAD2, M_LOAD3, M_SAVE1, M_SAVE2, M_SAVE3, M_INFO, M_CLOSE, M_COUNT
 };
 
@@ -374,7 +413,10 @@ struct App {
     XrSpace viewSpace = XR_NULL_HANDLE;
     bool hasCylinder = false, hasPicoControllers = false, hasRefreshExt = false, hasPassthroughExt = false;
     float refreshRate = 0;
-    std::string refreshRates, bindingInfo;
+    std::string refreshRates, bindingInfo, refreshNote;
+    std::vector<float> rates;
+    PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
+    int slowSeconds = 0;
     int64_t swapFormat = 0;
 
     Swapchain screen, stereoSc, glowSc, menuSc;   // stereoSc: AI 3D, left eye | right eye
@@ -399,7 +441,7 @@ struct App {
     int menuStickDir = 0;
 
     // GL
-    GLuint program = 0, fbo = 0, videoTex = 0, vao = 0, overlayTex = 0, depthTex = 0;
+    GLuint program = 0, fbo = 0, videoTex = 0, vao = 0, overlayTex = 0, depthTex = 0, guideTex = 0, refinedTex = 0;
     uint64_t depthSeq = 0;
     bool depthReady = false, stereoShown = false;
     int depthStatCount = 0;
@@ -450,7 +492,10 @@ const char* kGlowNames[] = {"Off", "Low", "Medium", "High"};
 const float kGlowStrength[] = {0.0f, 0.35f, 0.6f, 0.9f};
 const char* k3dNames[] = {"2D", "Side-by-side 3D", "Top-bottom 3D", "AI 3D (experimental)"};
 const char* kAiNames[] = {"Low", "Medium", "High"};
-const float kAiAmount[] = {0.008f, 0.015f, 0.025f};
+// How far behind the screen the far background sits, as a share of the gap between your eyes (1 = infinitely far).
+const float kAiFar[] = {0.35f, 0.6f, 0.85f};
+const char* kAiPlaceNames[] = {"Into the screen", "Balanced", "Pop out"};
+const float kAiPlaceConv[] = {0.95f, 0.75f, 0.5f};   // depth (0 far .. 1 near) that sits exactly on the screen
 const char* kRotateNames[] = {"None", "90 degrees (vertical)", "270 degrees (vertical)"};
 
 struct GamePreset { const char* name; Look look; };
@@ -721,11 +766,25 @@ bool initXr(App& a) {
     if (!makeSwapchain(a, a.screen, 1920, 1080)) return false;
     makeSwapchain(a, a.stereoSc, 3840, 1080);
     makeSwapchain(a, a.glowSc, 96, 54);
-    makeSwapchain(a, a.menuSc, 1024, 768);
+    makeSwapchain(a, a.menuSc, 1024, 840);
 
     glGenTextures(1, &a.depthTex);
     glBindTexture(GL_TEXTURE_2D, a.depthTex);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16F, kDepthSize, kDepthSize);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    glGenTextures(1, &a.guideTex);
+    glBindTexture(GL_TEXTURE_2D, a.guideTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB8, kDepthSize, kDepthSize);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    glGenTextures(1, &a.refinedTex);
+    glBindTexture(GL_TEXTURE_2D, a.refinedTex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, kRefinedW, kRefinedH);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -819,6 +878,8 @@ bool initXr(App& a) {
             }
             float want = best60 > 0 ? best60 : best;
             if (want > 0 && XR_SUCCEEDED(requestRate(a.session, want))) a.refreshRate = want;
+            a.rates = rates;
+            a.requestRate = requestRate;
         }
     }
 
@@ -901,6 +962,7 @@ void menuActivate(App& a, int dir) {
             break;
         case M_3D: cyc(s.mode3d, 4); a.screenDirty = true; break;
         case M_AI: cyc(s.aiStrength, 3); a.screenDirty = true; break;
+        case M_AIPLACE: cyc(s.aiPlace, 3); a.screenDirty = true; break;
         case M_SWAP: cyc(s.swapEyes, 2); break;
         case M_SHARPEN: cyc(s.sharpen, 3); a.screenDirty = true; break;
         case M_SCANLINES: cyc(s.scanlines, 2); a.screenDirty = true; break;
@@ -1248,6 +1310,10 @@ void updateScreen(App& a) {
             a.depthSeq = g_depthSeq;
             glBindTexture(GL_TEXTURE_2D, a.depthTex);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kDepthSize, kDepthSize, GL_RED, GL_FLOAT, g_depth.data());
+            glBindTexture(GL_TEXTURE_2D, a.guideTex);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kDepthSize, kDepthSize, GL_RGB, GL_UNSIGNED_BYTE, g_guide.data());
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             a.depthReady = true;
             newDepth = true;
         }
@@ -1258,12 +1324,14 @@ void updateScreen(App& a) {
     if (!showVideo) {
         std::string javaText;
         { std::lock_guard<std::mutex> l(g_javaTextMutex); javaText = g_javaText; }
-        char stats[400];
+        char stats[600];
         snprintf(stats, sizeof stats,
                  "\nFrames from card: %.1f/s   shown: %.1f/s   decode: %.1f ms\n"
-                 "Headset: %.1f fps, refresh %s (available: %s)\nPassthrough: %s   Controls: %s",
+                 "Headset: %.1f fps, refresh %s%s%s (available: %s)\nPassthrough: %s   Controls: %s",
                  a.cardFps, a.uploadFps, uvcsrc::decodeMs(), a.displayFps,
                  a.refreshRate > 0 ? (std::to_string((int)a.refreshRate) + " Hz").c_str() : "system default",
+                 a.refreshNote.c_str(),
+                 a.refreshRate > 0 && a.displayFps < a.refreshRate * 0.9f ? "  ** DROPPING FRAMES **" : "  - smooth",
                  a.refreshRates.empty() ? "not reported" : a.refreshRates.c_str(),
                  a.passthroughOk ? "available" : "not available", a.bindingInfo.c_str());
         std::string depthLine;
@@ -1334,14 +1402,37 @@ void updateScreen(App& a) {
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_2D, a.depthTex);
     glUniform1i(glGetUniformLocation(prog, "uDepth"), 5);
+    glActiveTexture(GL_TEXTURE6);
+    glBindTexture(GL_TEXTURE_2D, a.guideTex);
+    glUniform1i(glGetUniformLocation(prog, "uGuide"), 6);
     glActiveTexture(GL_TEXTURE0);
     if (stereo) {
+        // Pass 1: upscale the depth map so it follows the current picture's edges.
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.refinedTex, 0);
+        glViewport(0, 0, kRefinedW, kRefinedH);
+        glUniform1i(glGetUniformLocation(prog, "uMode"), 3);
+        glUniform2i(glGetUniformLocation(prog, "uTarget"), kRefinedW, kRefinedH);
+        glUniform1i(glGetUniformLocation(prog, "uOffsetX"), 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        // Pass 2: the two eyes, into the swapchain image.
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.images[idx].image, 0);
+        glUniform1i(glGetUniformLocation(prog, "uMode"), 0);
+        glUniform2i(glGetUniformLocation(prog, "uTarget"), a.screen.w, a.screen.h);
+        glActiveTexture(GL_TEXTURE7);
+        glBindTexture(GL_TEXTURE_2D, a.refinedTex);
+        glUniform1i(glGetUniformLocation(prog, "uRefined"), 7);
+        glActiveTexture(GL_TEXTURE0);
+        // Strength is set in real-world terms: the far background never sits further behind the screen than
+        // kAiFar of the gap between your eyes, whatever the screen size (more would make the eyes diverge).
+        float conv = kAiPlaceConv[a.settings.aiPlace];
+        float amount = kAiFar[a.settings.aiStrength] * 0.063f / (2.0f * conv * std::max(0.3f, a.settings.shape.width));
+        glUniform1f(glGetUniformLocation(prog, "uConv"), conv);
         // Left eye in the left half, right eye in the right half, each shifted by depth.
         for (int eye = 0; eye < 2; eye++) {
             glViewport(eye * a.screen.w, 0, a.screen.w, a.screen.h);
             glUniform1i(glGetUniformLocation(prog, "uOffsetX"), eye * a.screen.w);
             glUniform1f(glGetUniformLocation(prog, "uEye"), eye == 0 ? -1.0f : 1.0f);
-            glUniform1f(glGetUniformLocation(prog, "uDepthAmount"), kAiAmount[a.settings.aiStrength]);
+            glUniform1f(glGetUniformLocation(prog, "uDepthAmount"), amount);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
     } else {
@@ -1379,6 +1470,7 @@ void updateMenu(App& a) {
     lines[M_PASSTHROUGH] = std::string("Passthrough:  ") + (!a.passthroughOk ? "not available" : (s.passthrough ? "On" : "Off"));
     lines[M_3D] = std::string("3D mode:  ") + k3dNames[s.mode3d];
     lines[M_AI] = std::string("AI 3D depth:  ") + kAiNames[s.aiStrength];
+    lines[M_AIPLACE] = std::string("AI 3D placement:  ") + kAiPlaceNames[s.aiPlace];
     lines[M_SWAP] = std::string("Swap 3D eyes:  ") + (s.swapEyes ? "On" : "Off");
     lines[M_SHARPEN] = std::string("Sharpen:  ") + kSharpenNames[s.sharpen];
     lines[M_SCANLINES] = std::string("Scanlines:  ") + (s.scanlines ? "On" : "Off");
@@ -1417,6 +1509,23 @@ void renderFrame(App& a, float dt) {
             std::lock_guard<std::mutex> l(g_depthMutex);
             a.depthFps = (g_depthCount - a.depthStatCount) / a.statTimer;
             a.depthStatCount = g_depthCount;
+        }
+        // If the headset can't keep up with the refresh rate it asked for (frames dropped for 4 seconds
+        // running while worn), step down to the next rate: steady frames beat dropped ones.
+        if (a.requestRate && a.refreshRate > 0 && a.state == XR_SESSION_STATE_FOCUSED) {
+            a.slowSeconds = a.displayFps < a.refreshRate * 0.85f ? a.slowSeconds + 1 : 0;
+            if (a.slowSeconds >= 4) {
+                float lower = 0;
+                for (float r : a.rates) if (r < a.refreshRate - 1 && r >= 60 && r > lower) lower = r;
+                if (lower > 0 && XR_SUCCEEDED(a.requestRate(a.session, lower))) {
+                    char n[96];
+                    snprintf(n, sizeof n, " (lowered from %.0f Hz: frames were dropping)", a.refreshRate);
+                    a.refreshNote = n;
+                    a.refreshRate = lower;
+                    LOGI("refresh lowered to %.0f Hz", lower);
+                }
+                a.slowSeconds = 0;
+            }
         }
         a.statCardFrames = cf;
         a.statUploads = 0;
