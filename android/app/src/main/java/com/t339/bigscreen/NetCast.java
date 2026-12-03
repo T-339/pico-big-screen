@@ -36,7 +36,7 @@ final class NetCast {
     static final int PORT = 47900;
 
     static native void nativeNetFrame(ByteBuffer y, ByteBuffer u, ByteBuffer v, int width, int height,
-                                      int yStride, int uvStride, int uvPixelStride);
+                                      int yStride, int uvStride, int uvPixelStride, long ptsUs);
     static native void nativeNetStatus(String text, boolean connected);
 
     private final Context context;
@@ -236,7 +236,8 @@ final class NetCast {
                     Image.Plane[] p = img.getPlanes();
                     android.graphics.Rect crop = img.getCropRect();
                     nativeNetFrame(p[0].getBuffer(), p[1].getBuffer(), p[2].getBuffer(),
-                            crop.width(), crop.height(), p[0].getRowStride(), p[1].getRowStride(), p[1].getPixelStride());
+                            crop.width(), crop.height(), p[0].getRowStride(), p[1].getRowStride(), p[1].getPixelStride(),
+                            info.presentationTimeUs);
                 }
                 if (img != null) img.close();
             } catch (Exception e) {

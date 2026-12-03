@@ -26,6 +26,8 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <cstdlib>
+#include <deque>
 #include <vector>
 
 #include "font.h"
@@ -150,8 +152,16 @@ Java_com_t339_bigscreen_DepthWorker_nativeNnapiDevices(JNIEnv* env, jclass) {
 // ---------------------------------------------------------------- phone cast (NetCast.java)
 
 static std::mutex g_netMutex;
-static uvcsrc::Frame g_netFrame, g_netScratch;
+static uvcsrc::Frame g_netScratch;
 static uint64_t g_netSeq = 0;
+// Smoothing buffer: decoded phone frames wait here and are shown at the same spacing the phone made them,
+// a little later than they arrive, so Wi-Fi hiccups don't turn into jerky motion.
+struct NetQueued { uvcsrc::Frame f; int64_t showUs; };
+static std::deque<NetQueued> g_netQueue;
+static std::vector<uvcsrc::Frame> g_netPool;          // spare buffers, to avoid reallocating
+static int64_t g_netOffsetUs = INT64_MIN;             // arrival time minus phone time, best case seen
+static float g_netDelayMs = 50;                       // how far behind the best case frames are shown
+static int g_netLate = 0;                             // frames that missed their slot (for the info screen)
 static std::atomic<int64_t> g_netLastMs{0};
 static std::atomic<bool> g_netConnected{false};
 static std::string g_netStatus = "off";
@@ -163,12 +173,16 @@ static int64_t nowMs() {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_t339_bigscreen_NetCast_nativeNetFrame(JNIEnv* env, jclass, jobject yb, jobject ub, jobject vb, jint w, jint h,
-                                              jint yStride, jint uvStride, jint uvPix) {
+                                              jint yStride, jint uvStride, jint uvPix, jlong ptsUs) {
     const uint8_t* Y = (const uint8_t*)env->GetDirectBufferAddress(yb);
     const uint8_t* U = (const uint8_t*)env->GetDirectBufferAddress(ub);
     const uint8_t* V = (const uint8_t*)env->GetDirectBufferAddress(vb);
     if (!Y || !U || !V || w < 16 || h < 16) return;
     w &= ~1; h &= ~1;
+    {
+        std::lock_guard<std::mutex> l(g_netMutex);
+        if (!g_netPool.empty()) { g_netScratch = std::move(g_netPool.back()); g_netPool.pop_back(); }
+    }
     uvcsrc::Frame& f = g_netScratch;   // only the decode thread writes here
     f.format = uvcsrc::Format::Planar;
     f.limited = true;
@@ -186,8 +200,21 @@ Java_com_t339_bigscreen_NetCast_nativeNetFrame(JNIEnv* env, jclass, jobject yb, 
         if (uvPix == 1) { memcpy(ou, su, f.chromaW); memcpy(ov, sv, f.chromaW); }
         else for (int x = 0; x < f.chromaW; x++) { ou[x] = su[x * uvPix]; ov[x] = sv[x * uvPix]; }
     }
+    int64_t arriveUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> l(g_netMutex);
-    std::swap(g_netFrame, g_netScratch);
+    // Track the clock offset (the fastest a frame has ever got here), letting it creep up slowly so a
+    // drifting phone clock is followed; then how late this frame is compared with that best case.
+    int64_t off = arriveUs - (int64_t)ptsUs;
+    if (g_netOffsetUs == INT64_MIN || off < g_netOffsetUs || std::abs((long long)(off - g_netOffsetUs)) > 2000000) g_netOffsetUs = off;
+    else g_netOffsetUs += 20;
+    float lateMs = (off - g_netOffsetUs) / 1000.0f;
+    // Buffer just enough to cover recent lateness (grows at once, shrinks slowly), between 20 and 250 ms.
+    g_netDelayMs = std::max(g_netDelayMs * 0.998f, lateMs + 8.0f);
+    g_netDelayMs = std::min(250.0f, std::max(20.0f, g_netDelayMs));
+    g_netQueue.push_back({std::move(g_netScratch), (int64_t)ptsUs});
+    g_netScratch = uvcsrc::Frame();
+    while (g_netQueue.size() > 16) { g_netPool.push_back(std::move(g_netQueue.front().f)); g_netQueue.pop_front(); }
     g_netSeq++;
     g_netCount++;
     g_netLastMs = nowMs();
@@ -205,12 +232,22 @@ Java_com_t339_bigscreen_NetCast_nativeNetStatus(JNIEnv* env, jclass, jstring tex
 // The phone counts as the video source while it's connected and sent a picture in the last 1.5 s.
 static bool netActive() { return g_netConnected.load() && nowMs() - g_netLastMs.load() < 1500; }
 
+// Hands over the newest frame whose time has come (phone time + offset + buffer), dropping any older ones.
 static bool netLatest(uint64_t& lastSeq, uvcsrc::Frame& out) {
+    int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> l(g_netMutex);
-    if (g_netSeq == lastSeq || g_netFrame.data.empty()) return false;
-    lastSeq = g_netSeq;
-    std::swap(out, g_netFrame);
-    g_netFrame.data.clear();
+    int64_t cutoff = nowUs - g_netOffsetUs - (int64_t)(g_netDelayMs * 1000);   // in phone time
+    int pick = -1;
+    for (int i = 0; i < (int)g_netQueue.size(); i++) if (g_netQueue[i].showUs <= cutoff) pick = i;
+    if (pick < 0) return false;
+    if (pick > 0) g_netLate += pick;   // skipped frames: their slot passed before they were shown
+    for (int i = 0; i < pick; i++) { g_netPool.push_back(std::move(g_netQueue.front().f)); g_netQueue.pop_front(); }
+    if (!out.data.empty()) g_netPool.push_back(std::move(out));
+    out = std::move(g_netQueue.front().f);
+    g_netQueue.pop_front();
+    while (g_netPool.size() > 4) g_netPool.pop_back();
+    lastSeq = ++g_netSeq;
     return true;
 }
 
@@ -1556,7 +1593,9 @@ void updateScreen(App& a) {
             std::lock_guard<std::mutex> l(g_netMutex);
             char d[300];
             snprintf(d, sizeof d, "\nPhone cast: %s%s", g_netStatus.c_str(),
-                     net ? (", " + std::to_string((int)(a.netFps + 0.5f)) + " fps - showing the phone").c_str() : "");
+                     net ? (", " + std::to_string((int)(a.netFps + 0.5f)) + " fps, smoothing buffer " +
+                            std::to_string((int)g_netDelayMs) + " ms, " + std::to_string(g_netLate) +
+                            " frames skipped - showing the phone").c_str() : "");
             depthLine += d;
         }
         text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() + stats + depthLine +
