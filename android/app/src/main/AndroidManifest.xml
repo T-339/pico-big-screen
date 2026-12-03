@@ -8,6 +8,11 @@
 
     <!-- Android 9+ requires CAMERA before an app may open a USB video (UVC) device -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Cast to Big Screen: a phone on the same Wi-Fi streams its screen here -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />

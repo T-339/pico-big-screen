@@ -113,6 +113,73 @@ Java_com_t339_bigscreen_DepthWorker_nativeSetDepth(JNIEnv* env, jclass, jfloatAr
     g_depthCount++;
 }
 
+// ---------------------------------------------------------------- phone cast (NetCast.java)
+
+static std::mutex g_netMutex;
+static uvcsrc::Frame g_netFrame, g_netScratch;
+static uint64_t g_netSeq = 0;
+static std::atomic<int64_t> g_netLastMs{0};
+static std::atomic<bool> g_netConnected{false};
+static std::string g_netStatus = "off";
+static int g_netCount = 0;
+
+static int64_t nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_t339_bigscreen_NetCast_nativeNetFrame(JNIEnv* env, jclass, jobject yb, jobject ub, jobject vb, jint w, jint h,
+                                              jint yStride, jint uvStride, jint uvPix) {
+    const uint8_t* Y = (const uint8_t*)env->GetDirectBufferAddress(yb);
+    const uint8_t* U = (const uint8_t*)env->GetDirectBufferAddress(ub);
+    const uint8_t* V = (const uint8_t*)env->GetDirectBufferAddress(vb);
+    if (!Y || !U || !V || w < 16 || h < 16) return;
+    w &= ~1; h &= ~1;
+    uvcsrc::Frame& f = g_netScratch;   // only the decode thread writes here
+    f.format = uvcsrc::Format::Planar;
+    f.limited = true;
+    f.width = w; f.height = h; f.chromaW = w / 2; f.chromaH = h / 2;
+    size_t ySize = (size_t)w * h, cSize = (size_t)f.chromaW * f.chromaH;
+    f.data.resize(ySize + 2 * cSize);
+    for (int r = 0; r < h; r++) memcpy(&f.data[(size_t)r * w], Y + (size_t)r * yStride, w);
+    uint8_t* du = &f.data[ySize];
+    uint8_t* dv = &f.data[ySize + cSize];
+    for (int r = 0; r < f.chromaH; r++) {
+        const uint8_t* su = U + (size_t)r * uvStride;
+        const uint8_t* sv = V + (size_t)r * uvStride;
+        uint8_t* ou = du + (size_t)r * f.chromaW;
+        uint8_t* ov = dv + (size_t)r * f.chromaW;
+        if (uvPix == 1) { memcpy(ou, su, f.chromaW); memcpy(ov, sv, f.chromaW); }
+        else for (int x = 0; x < f.chromaW; x++) { ou[x] = su[x * uvPix]; ov[x] = sv[x * uvPix]; }
+    }
+    std::lock_guard<std::mutex> l(g_netMutex);
+    std::swap(g_netFrame, g_netScratch);
+    g_netSeq++;
+    g_netCount++;
+    g_netLastMs = nowMs();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_t339_bigscreen_NetCast_nativeNetStatus(JNIEnv* env, jclass, jstring text, jboolean connected) {
+    const char* c = env->GetStringUTFChars(text, nullptr);
+    std::lock_guard<std::mutex> l(g_netMutex);
+    g_netStatus = c;
+    env->ReleaseStringUTFChars(text, c);
+    g_netConnected = connected != JNI_FALSE;
+}
+
+// The phone counts as the video source while it's connected and sent a picture in the last 1.5 s.
+static bool netActive() { return g_netConnected.load() && nowMs() - g_netLastMs.load() < 1500; }
+
+static bool netLatest(uint64_t& lastSeq, uvcsrc::Frame& out) {
+    std::lock_guard<std::mutex> l(g_netMutex);
+    if (g_netSeq == lastSeq || g_netFrame.data.empty()) return false;
+    lastSeq = g_netSeq;
+    std::swap(out, g_netFrame);
+    g_netFrame.data.clear();
+    return true;
+}
+
 namespace {
 
 // ---------------------------------------------------------------- small maths
@@ -262,7 +329,9 @@ uniform highp sampler2D uY;
 uniform highp sampler2D uU;
 uniform highp sampler2D uV;
 uniform highp sampler2D uOverlay;
-uniform int uPlanar;      // 1 = decoded MJPEG planes (full-range BT.601)
+uniform int uPlanar;      // 1 = planes: decoded MJPEG (full-range BT.601) or phone cast (uLimited)
+uniform int uLimited;     // planes are limited-range BT.709 (phone cast)
+uniform vec2 uFit;        // share of the screen the picture fills (letterboxing for non-16:9 sources)
 uniform ivec2 uChroma;
 uniform ivec2 uVideo;
 uniform ivec2 uTarget;
@@ -291,6 +360,12 @@ vec3 videoRGB(int vx, int vy) {
         ivec2 c = ivec2(vx * uChroma.x / uVideo.x, vy * uChroma.y / uVideo.y);
         float u = texelFetch(uU, c, 0).r - 0.5;
         float v = texelFetch(uV, c, 0).r - 0.5;
+        if (uLimited == 1) {
+            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            u *= 255.0 / 224.0;
+            v *= 255.0 / 224.0;
+            return vec3(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u);
+        }
         return vec3(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
     }
     vec4 t = texelFetch(uTex, ivec2(vx >> 1, vy), 0);
@@ -331,8 +406,15 @@ void main() {
         return;
     } else {
         int px = p.x - uOffsetX;
-        int vx = px * uVideo.x / uTarget.x;
-        int vy = (uTarget.y - 1 - p.y) * uVideo.y / uTarget.y;   // video rows go top-down
+        // Screen position (top-down), squeezed to keep the picture's own shape; black outside it.
+        vec2 t = (vec2(float(px), float(uTarget.y - 1 - p.y)) + 0.5) / vec2(uTarget);
+        t = (t - 0.5) / uFit + 0.5;
+        if (t.x < 0.0 || t.x >= 1.0 || t.y < 0.0 || t.y >= 1.0) {
+            outColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+        }
+        int vx = int(t.x * float(uVideo.x));
+        int vy = int(t.y * float(uVideo.y));   // video rows go top-down
         if (uDepthAmount > 0.0) {
             // Each eye sees the picture shifted sideways by depth. Look up the depth where the shifted pixel
             // comes FROM (a few refining steps), so edges move cleanly instead of tearing or doubling.
@@ -452,7 +534,10 @@ struct App {
     int videoW = 1920, videoH = 1080;
     bool haveVideo = false, planar = false;
     uvcsrc::Frame frame;
-    uint64_t frameSeq = 0;
+    uint64_t frameSeq = 0, netSeq = 0;
+    bool planarLimited = false;
+    float netFps = 0;
+    int netStatCount = 0;
     int drawnStatus = -1;
     std::string drawnText;
     std::vector<uint8_t> overlay;
@@ -1097,6 +1182,18 @@ void handleInput(App& a, XrTime t, float dt) {
 
 // ---------------------------------------------------------------- video and glow
 
+// Planar YUV (0..1, chroma centred on 0) to RGB: JPEG full-range BT.601, or limited-range BT.709 for the phone.
+inline void planarToRgb(bool limited, float Y, float U, float V, float rgb[3]) {
+    if (limited) {
+        Y = (Y - 16.0f / 255.0f) * (255.0f / 219.0f);
+        U *= 255.0f / 224.0f;
+        V *= 255.0f / 224.0f;
+        rgb[0] = Y + 1.5748f * V; rgb[1] = Y - 0.1873f * U - 0.4681f * V; rgb[2] = Y + 1.8556f * U;
+    } else {
+        rgb[0] = Y + 1.402f * V; rgb[1] = Y - 0.344136f * U - 0.714136f * V; rgb[2] = Y + 1.772f * U;
+    }
+}
+
 void computeAverages(App& a) {
     const uvcsrc::Frame& f = a.frame;
     if (f.width <= 0) return;
@@ -1124,9 +1221,9 @@ void computeAverages(App& a) {
                         Y = f.data[(size_t)y * f.width + x] / 255.0f;
                         U = f.data[ySize + (size_t)cy * f.chromaW + cx] / 255.0f - 0.5f;
                         V = f.data[ySize + cSize + (size_t)cy * f.chromaW + cx] / 255.0f - 0.5f;
-                        acc[0] += Y + 1.402f * V;
-                        acc[1] += Y - 0.344136f * U - 0.714136f * V;
-                        acc[2] += Y + 1.772f * U;
+                        float rgb[3];
+                        planarToRgb(f.limited, Y, U, V, rgb);
+                        for (int c = 0; c < 3; c++) acc[c] += rgb[c];
                     }
                 }
             for (int c = 0; c < 3; c++) {
@@ -1227,7 +1324,7 @@ void publishSmallFrame(App& a) {
                 Y = f.data[(size_t)sy * f.width + sx] / 255.0f;
                 U = f.data[ySize + (size_t)cy * f.chromaW + cx] / 255.0f - 0.5f;
                 V = f.data[ySize + cSize + (size_t)cy * f.chromaW + cx] / 255.0f - 0.5f;
-                rgb[0] = Y + 1.402f * V; rgb[1] = Y - 0.344136f * U - 0.714136f * V; rgb[2] = Y + 1.772f * U;
+                planarToRgb(f.limited, Y, U, V, rgb);
             }
             uint8_t* o = &g_small[((size_t)y * N + x) * 3];
             for (int c = 0; c < 3; c++) o[c] = (uint8_t)(clampf(rgb[c], 0, 1) * 255.0f);
@@ -1250,10 +1347,12 @@ const char* statusName(int st) {
 
 // Draws the newest video frame (or the status/info screen) into the screen swapchain if anything changed.
 void updateScreen(App& a) {
-    int st = (int)uvcsrc::status();
+    // The phone (cast over Wi-Fi) takes over while it's sending; otherwise the capture card.
+    bool net = netActive();
+    int st = net ? (int)uvcsrc::Status::Streaming : (int)uvcsrc::status();
     bool newFrame = false;
     if (st == (int)uvcsrc::Status::Streaming) {
-        newFrame = uvcsrc::latestFrame(a.frameSeq, a.frame);
+        newFrame = net ? netLatest(a.netSeq, a.frame) : uvcsrc::latestFrame(a.frameSeq, a.frame);
         if (newFrame) {
             const uvcsrc::Frame& f = a.frame;
             int w = f.width, h = f.height;
@@ -1292,6 +1391,7 @@ void updateScreen(App& a) {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, f.chromaW, f.chromaH, GL_RED, GL_UNSIGNED_BYTE,
                                 f.data.data() + ySize + cSize);
                 a.planar = true;
+                a.planarLimited = f.limited;
             }
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             a.haveVideo = true;
@@ -1340,6 +1440,13 @@ void updateScreen(App& a) {
             char d[300];
             snprintf(d, sizeof d, "\nAI 3D: %s, %.0f ms, %.1f depth maps/s", g_depthInfo.c_str(), g_depthMs, a.depthFps);
             depthLine = d;
+        }
+        {
+            std::lock_guard<std::mutex> l(g_netMutex);
+            char d[300];
+            snprintf(d, sizeof d, "\nPhone cast: %s%s", g_netStatus.c_str(),
+                     net ? (", " + std::to_string((int)(a.netFps + 0.5f)) + " fps - showing the phone").c_str() : "");
+            depthLine += d;
         }
         text = "BIG SCREEN\n\n" + javaText + "\nVideo: " + statusName(st) + "\n  " + uvcsrc::lastMessage() + stats + depthLine +
                "\n\nB / Y = menu   A / X = recenter   grip = grab & move\n"
@@ -1392,6 +1499,14 @@ void updateScreen(App& a) {
     }
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(glGetUniformLocation(prog, "uPlanar"), a.planar ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "uLimited"), a.planar && a.planarLimited ? 1 : 0);
+    {
+        float va = a.videoH > 0 ? (float)a.videoW / a.videoH : 16.0f / 9.0f;
+        float sa = (float)a.screen.w / a.screen.h;
+        if (std::fabs(va - sa) < 0.02f || !showVideo) glUniform2f(glGetUniformLocation(prog, "uFit"), 1.0f, 1.0f);
+        else if (va > sa) glUniform2f(glGetUniformLocation(prog, "uFit"), 1.0f, sa / va);
+        else glUniform2f(glGetUniformLocation(prog, "uFit"), va / sa, 1.0f);
+    }
     glUniform2i(glGetUniformLocation(prog, "uChroma"), a.chromaW, a.chromaH);
     glUniform2i(glGetUniformLocation(prog, "uVideo"), a.videoW, a.videoH);
     glUniform2i(glGetUniformLocation(prog, "uTarget"), a.screen.w, a.screen.h);
@@ -1509,6 +1624,11 @@ void renderFrame(App& a, float dt) {
             std::lock_guard<std::mutex> l(g_depthMutex);
             a.depthFps = (g_depthCount - a.depthStatCount) / a.statTimer;
             a.depthStatCount = g_depthCount;
+        }
+        {
+            std::lock_guard<std::mutex> l(g_netMutex);
+            a.netFps = (g_netCount - a.netStatCount) / a.statTimer;
+            a.netStatCount = g_netCount;
         }
         // If the headset can't keep up with the refresh rate it asked for (frames dropped for 4 seconds
         // running while worn), step down to the next rate: steady frames beat dropped ones.

@@ -25,6 +25,7 @@ struct Frame {
     // YUY2: data holds width*height*2 bytes.
     // Planar: data holds Y (width*height), then U and V (chromaW*chromaH each). Full-range BT.601 (JPEG).
     int chromaW = 0, chromaH = 0;
+    bool limited = false;   // Planar only: true = limited-range BT.709 (phone cast) instead of full-range BT.601
     std::vector<uint8_t> data;
 };
 
