@@ -55,11 +55,6 @@ jobs:
           done
           ls -la android/app/src/main/assets
 
-      - name: Make the tiny DSP test model
-        run: |
-          pip install --quiet tensorflow-cpu==2.16.2 || pip install --quiet tensorflow-cpu
-          python tools/make_probe_model.py || echo "probe model skipped"
-
       - name: Build
         working-directory: android
         env:

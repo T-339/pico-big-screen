@@ -285,6 +285,7 @@ struct Look {
 
 struct Settings : Look {
     int passthrough = 0;   // 0 off, 1 on
+    int refresh = 0;       // 0 auto, 1 = 120 Hz, 2 = 90 Hz, 3 = 72 Hz
     Look profiles[3];
     bool profSet[3] = {false, false, false};
 };
@@ -312,7 +313,7 @@ void sanitize(Look& l) {
 void saveSettings(const Settings& s) {
     FILE* f = fopen(g_settingsPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "v4 %d\n", s.passthrough);
+    fprintf(f, "v5 %d %d\n", s.passthrough, s.refresh);
     writeLook(f, s);
     for (int i = 0; i < 3; i++) {
         fprintf(f, "%d ", s.profSet[i] ? 1 : 0);
@@ -326,9 +327,13 @@ void loadSettings(Settings& s) {
     if (!f) return;
     char ver[8] = {0};
     Settings t;
-    bool v4 = false;
-    if (fscanf(f, "%7s", ver) == 1 && ((v4 = strcmp(ver, "v4") == 0) || strcmp(ver, "v3") == 0) &&
-        fscanf(f, "%d", &t.passthrough) == 1 && readLook(f, t, v4)) {
+    bool v4 = false, v5 = false;
+    if (fscanf(f, "%7s", ver) == 1 &&
+        ((v5 = strcmp(ver, "v5") == 0) || (v4 = strcmp(ver, "v4") == 0) || strcmp(ver, "v3") == 0) &&
+        fscanf(f, "%d", &t.passthrough) == 1 && (!v5 || fscanf(f, "%d", &t.refresh) == 1) &&
+        readLook(f, t, v4 || v5)) {
+        v4 = v4 || v5;
+        t.refresh = std::max(0, std::min(3, t.refresh));
         for (int i = 0; i < 3; i++) {
             int set = 0;
             if (fscanf(f, "%d", &set) == 1 && readLook(f, t.profiles[i], v4)) t.profSet[i] = set != 0;
@@ -533,7 +538,7 @@ struct Hand {
 };
 
 enum MenuItem {
-    M_GAME, M_SHAPE, M_ROTATE, M_GLOW, M_PASSTHROUGH, M_3D, M_AI, M_AIPLACE, M_SWAP, M_SHARPEN, M_SCANLINES,
+    M_GAME, M_SHAPE, M_ROTATE, M_GLOW, M_PASSTHROUGH, M_3D, M_AI, M_AIPLACE, M_SWAP, M_SHARPEN, M_SCANLINES, M_REFRESH,
     M_LOAD1, M_LOAD2, M_LOAD3, M_SAVE1, M_SAVE2, M_SAVE3, M_INFO, M_CLOSE, M_COUNT
 };
 
@@ -560,6 +565,8 @@ struct App {
     std::vector<float> rates;
     PFN_xrRequestDisplayRefreshRateFB requestRate = nullptr;
     int slowSeconds = 0;
+    float autoRate = 0;        // what Auto starts at (120 Hz for 60 fps video)
+    int64_t graceUntil = 0;    // don't judge dropped frames before this (start-up, AI 3D engine test)
     int64_t swapFormat = 0;
 
     Swapchain screen, stereoSc, glowSc, menuSc;   // stereoSc: AI 3D, left eye | right eye
@@ -831,6 +838,21 @@ void setPassthrough(App& a, bool on) {
     a.passthroughRunning = on;
 }
 
+const char* kRefreshNames[] = {"Auto", "120 Hz", "90 Hz", "72 Hz"};
+const float kRefreshHz[] = {0, 120, 90, 72};
+
+// Asks the headset for the chosen refresh rate (Auto = best for 60 fps video, stepping down if frames drop).
+void applyRefresh(App& a) {
+    a.slowSeconds = 0;
+    a.refreshNote.clear();
+    a.graceUntil = nowMs() + 20000;
+    if (!a.requestRate || a.rates.empty()) return;
+    float want = a.settings.refresh == 0 ? a.autoRate : kRefreshHz[a.settings.refresh];
+    float pick = 0;
+    for (float r : a.rates) if (pick == 0 || std::fabs(r - want) < std::fabs(pick - want)) pick = r;
+    if (pick > 0 && XR_SUCCEEDED(a.requestRate(a.session, pick))) a.refreshRate = pick;
+}
+
 bool initXr(App& a) {
     PFN_xrInitializeLoaderKHR initLoader = nullptr;
     xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", (PFN_xrVoidFunction*)&initLoader);
@@ -913,7 +935,7 @@ bool initXr(App& a) {
     if (!makeSwapchain(a, a.screen, 1920, 1080)) return false;
     makeSwapchain(a, a.stereoSc, 3840, 1080);
     makeSwapchain(a, a.glowSc, 96, 54);
-    makeSwapchain(a, a.menuSc, 1024, 840);
+    makeSwapchain(a, a.menuSc, 1024, 880);
 
     glGenTextures(1, &a.depthTex);
     glBindTexture(GL_TEXTURE_2D, a.depthTex);
@@ -1031,10 +1053,10 @@ bool initXr(App& a) {
                 best = std::max(best, rr);
                 if (std::fabs(std::fmod(rr, 60.0f)) < 0.5f) best60 = std::max(best60, rr);
             }
-            float want = best60 > 0 ? best60 : best;
-            if (want > 0 && XR_SUCCEEDED(requestRate(a.session, want))) a.refreshRate = want;
+            a.autoRate = best60 > 0 ? best60 : best;
             a.rates = rates;
             a.requestRate = requestRate;
+            applyRefresh(a);
         }
     }
 
@@ -1115,12 +1137,13 @@ void menuActivate(App& a, int dir) {
             if (!a.passthroughOk) { showToast(a, "Passthrough isn't available to apps on this headset"); return; }
             cyc(s.passthrough, 2);
             break;
-        case M_3D: cyc(s.mode3d, 4); a.screenDirty = true; break;
+        case M_3D: cyc(s.mode3d, 4); a.screenDirty = true; a.slowSeconds = 0; a.graceUntil = nowMs() + 20000; break;
         case M_AI: cyc(s.aiStrength, 3); a.screenDirty = true; break;
         case M_AIPLACE: cyc(s.aiPlace, 3); a.screenDirty = true; break;
         case M_SWAP: cyc(s.swapEyes, 2); break;
         case M_SHARPEN: cyc(s.sharpen, 3); a.screenDirty = true; break;
         case M_SCANLINES: cyc(s.scanlines, 2); a.screenDirty = true; break;
+        case M_REFRESH: cyc(s.refresh, 4); applyRefresh(a); break;
         case M_LOAD1: case M_LOAD2: case M_LOAD3: {
             int i = a.menuSel - M_LOAD1;
             if (!s.profSet[i]) { showToast(a, "Profile " + std::to_string(i + 1) + " is empty"); return; }
@@ -1669,6 +1692,8 @@ void updateMenu(App& a) {
     lines[M_SWAP] = std::string("Swap 3D eyes:  ") + (s.swapEyes ? "On" : "Off");
     lines[M_SHARPEN] = std::string("Sharpen:  ") + kSharpenNames[s.sharpen];
     lines[M_SCANLINES] = std::string("Scanlines:  ") + (s.scanlines ? "On" : "Off");
+    lines[M_REFRESH] = std::string("Refresh rate:  ") + kRefreshNames[s.refresh] +
+                       (s.refresh == 0 && a.refreshRate > 0 ? " (now " + std::to_string((int)a.refreshRate) + " Hz)" : "");
     for (int i = 0; i < 3; i++) { lines[M_LOAD1 + i] = prof(i, false); lines[M_SAVE1 + i] = prof(i, true); }
     lines[M_INFO] = std::string("Info screen:  ") + (a.showInfo ? "On" : "Off");
     lines[M_CLOSE] = "Close menu";
@@ -1712,7 +1737,11 @@ void renderFrame(App& a, float dt) {
         }
         // If the headset can't keep up with the refresh rate it asked for (frames dropped for 4 seconds
         // running while worn), step down to the next rate: steady frames beat dropped ones.
-        if (a.requestRate && a.refreshRate > 0 && a.state == XR_SESSION_STATE_FOCUSED) {
+        bool testing;
+        { std::lock_guard<std::mutex> l(g_depthMutex); testing = g_depthInfo.rfind("choosing", 0) == 0; }
+        if (testing) a.graceUntil = std::max(a.graceUntil, nowMs() + 5000);
+        if (a.settings.refresh == 0 && a.requestRate && a.refreshRate > 0 && a.state == XR_SESSION_STATE_FOCUSED &&
+            nowMs() > a.graceUntil) {
             a.slowSeconds = a.displayFps < a.refreshRate * 0.85f ? a.slowSeconds + 1 : 0;
             if (a.slowSeconds >= 4) {
                 float lower = 0;

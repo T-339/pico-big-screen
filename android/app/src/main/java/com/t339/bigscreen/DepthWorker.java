@@ -13,7 +13,6 @@ import org.tensorflow.lite.Tensor;
 import org.tensorflow.lite.gpu.GpuDelegate;
 import org.tensorflow.lite.nnapi.NnApiDelegate;
 
-import com.qualcomm.qti.QnnDelegate;
 
 import java.io.FileInputStream;
 import java.nio.ByteBuffer;
@@ -103,7 +102,6 @@ final class DepthWorker implements Runnable {
             try { tfl.close(); } catch (Throwable ignored) {}
             if (delegate instanceof NnApiDelegate) ((NnApiDelegate) delegate).close();
             if (delegate instanceof GpuDelegate) ((GpuDelegate) delegate).close();
-            if (delegate instanceof QnnDelegate) ((QnnDelegate) delegate).close();
         }
 
         /** Fills the input from an sRGB byte picture, whatever the model's input type is. */
@@ -184,7 +182,6 @@ final class DepthWorker implements Runnable {
             if (e != null) e.close();
             else if (delegate instanceof NnApiDelegate) ((NnApiDelegate) delegate).close();
             else if (delegate instanceof GpuDelegate) ((GpuDelegate) delegate).close();
-            else if (delegate instanceof QnnDelegate) ((QnnDelegate) delegate).close();
             return null;
         }
     }
@@ -218,32 +215,7 @@ final class DepthWorker implements Runnable {
         }
         report.append("NNAPI devices: ").append(devs.length() == 0 ? "none" : devs.toString().trim()).append("; ");
         // Qualcomm's own runtime on the Hexagon DSP (the XR2's AI processor), 8-bit model only.
-        // First a tiny one-layer model: tells whether the DSP can be used at all, separately from MiDaS.
-        if (!new java.io.File(context.getFilesDir(), "qnn_trying").exists()) report.append(probeDsp()).append("; ");
-        // If trying it ever crashes the app, a marker file left behind makes the next start skip it.
-        java.io.File marker = new java.io.File(context.getFilesDir(), "qnn_trying");
-        boolean crashedBefore = marker.exists();
-        if (crashedBefore) report.append("AI chip via Qualcomm: skipped (it crashed the app last time); ");
-        String[][] qnn = {{"AI chip via Qualcomm (unsigned)", "UNSIGNED"}, {"AI chip via Qualcomm (adaptive)", "ADAPTIVE"}};
-        if (!crashedBefore) try { marker.createNewFile(); } catch (Exception ignored) {}
-        for (String[] qv : qnn) {
-            if (!running || q8 == null || crashedBefore) break;
-            Engine e = null;
-            QnnDelegate d = null;
-            try {
-                d = qnnDsp(qv[1].equals("UNSIGNED"));
-                e = tryEngine(qv[0], q8, d, 2, test);
-            } catch (Throwable t) {
-                String m = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
-                lastError = m.length() > 70 ? m.substring(0, 70) + "..." : m;
-                if (d != null) try { d.close(); } catch (Throwable ignored) {}
-            }
-            if (e != null) found.add(e);
-            report.append(qv[0]).append(": ").append(e == null ? "n/a (" + lastError + ")" : String.format("%.0f ms", e.ms)).append("; ");
-            if (e != null) break;   // one working DSP session is enough
-        }
-        if (!crashedBefore) marker.delete();
-        saveDiagnostics(report.toString());
+        // (Qualcomm's QNN DSP runtime was tried on 3 Dec 2026: Pico OS only allows signed code on the DSP. See README.)
         plan.add(new String[]{"8-bit on CPU", "q", "cpu"});
         plan.add(new String[]{"CPU", "f", "cpu"});
         for (String[] p : plan) {
@@ -271,48 +243,8 @@ final class DepthWorker implements Runnable {
         return best;
     }
 
-    private QnnDelegate qnnDsp(boolean unsigned) {
-        QnnDelegate.Options o = new QnnDelegate.Options();
-        o.setBackendType(QnnDelegate.Options.BackendType.DSP_BACKEND);
-        o.setSkelLibraryDir(context.getApplicationInfo().nativeLibraryDir);
-        o.setDspOptions(QnnDelegate.Options.DspPerformanceMode.DSP_PERFORMANCE_SUSTAINED_HIGH_PERFORMANCE,
-                unsigned ? QnnDelegate.Options.DspPdSession.DSP_PD_SESSION_UNSIGNED
-                         : QnnDelegate.Options.DspPdSession.DSP_PD_SESSION_ADAPTIVE);
-        o.setLogLevel(QnnDelegate.Options.LogLevel.LOG_LEVEL_INFO);
-        return new QnnDelegate(o);
-    }
-
-    /** Runs the tiny test model on the DSP. */
-    private String probeDsp() {
-        MappedByteBuffer m = loadModel("dsp_probe.tflite");
-        if (m == null) return "DSP test model: missing";
-        java.io.File marker = new java.io.File(context.getFilesDir(), "qnn_trying");
-        try { marker.createNewFile(); } catch (Exception ignored) {}
-        QnnDelegate d = null;
-        Interpreter tfl = null;
-        try {
-            d = qnnDsp(true);
-            Interpreter.Options o = new Interpreter.Options();
-            o.addDelegate(d);
-            tfl = new Interpreter(m, o);
-            ByteBuffer in = ByteBuffer.allocateDirect(tfl.getInputTensor(0).numBytes()).order(ByteOrder.nativeOrder());
-            ByteBuffer out = ByteBuffer.allocateDirect(tfl.getOutputTensor(0).numBytes()).order(ByteOrder.nativeOrder());
-            tfl.run(in, out);
-            long t0 = SystemClock.elapsedRealtimeNanos();
-            for (int i = 0; i < 5; i++) { in.rewind(); out.rewind(); tfl.run(in, out); }
-            return String.format("DSP test model: WORKS (%.1f ms)", (SystemClock.elapsedRealtimeNanos() - t0) / 5e6);
-        } catch (Throwable t) {
-            String msg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage().replace('\n', ' ');
-            return "DSP test model: failed (" + (msg.length() > 70 ? msg.substring(0, 70) + "..." : msg) + ")";
-        } finally {
-            if (tfl != null) tfl.close();
-            if (d != null) try { d.close(); } catch (Throwable ignored) {}
-            marker.delete();
-        }
-    }
-
     /**
-     * Saves the engine test results plus this app's own log lines about Qualcomm/DSP to
+     * Saves the engine test results plus this app's own log lines about the depth model to
      * /sdcard/Android/data/com.t339.bigscreen/files/ai3d_test.txt, where Pico Bridge can read them.
      */
     private void saveDiagnostics(String report) {
@@ -324,7 +256,7 @@ final class DepthWorker implements Runnable {
                     "--pid=" + android.os.Process.myPid()});
             java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
             java.util.ArrayDeque<String> keep = new java.util.ArrayDeque<>();
-            java.util.regex.Pattern want = java.util.regex.Pattern.compile("(?i)qnn|dsp|rpc|skel|stub|delegate|tflite|BigScreenDepth|hexagon|libcdsp");
+            java.util.regex.Pattern want = java.util.regex.Pattern.compile("(?i)delegate|tflite|nnapi|BigScreenDepth");
             for (String line; (line = r.readLine()) != null; ) {
                 if (want.matcher(line).find()) { keep.add(line); if (keep.size() > 300) keep.removeFirst(); }
             }

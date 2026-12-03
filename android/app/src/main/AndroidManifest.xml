@@ -28,11 +28,7 @@
     <application
         android:label="@string/app_name"
         android:hasCode="true"
-        android:allowBackup="false"
-        android:extractNativeLibs="true">
-
-        <!-- Qualcomm DSP access (for the depth model), if the headset allows apps to use it -->
-        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+        android:allowBackup="false">
 
         <!-- 2D window that asks for USB + microphone permission (those pop-ups don't show inside VR apps) -->
         <activity
