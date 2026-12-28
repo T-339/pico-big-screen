@@ -80,6 +80,7 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        CastLog.init(this);
         usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
 
         IntentFilter filter = new IntentFilter();

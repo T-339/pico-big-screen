@@ -50,14 +50,19 @@ final class NetCast {
 
     NetCast(Context context) { this.context = context; }
 
+    // Counters for the cast log (reset per connection)
+    private static volatile int statPackets, statFrames, statNoInput, statDecoded, statNullImage, statFrameErrors;
+
     synchronized void start() {
         if (running) return;
         running = true;
+        CastLog.add("receiver starting");
         acceptThread = new Thread(this::acceptLoop, "cast-accept");
         acceptThread.start();
     }
 
     synchronized void stop() {
+        if (running) CastLog.add("receiver stopping (Big Screen paused or closed)");
         running = false;
         closeQuietly(server);
         closeQuietly(client);
@@ -67,6 +72,15 @@ final class NetCast {
         }
         if (multicast != null && multicast.isHeld()) multicast.release();
         nativeNetStatus("off", false);
+    }
+
+    private String localIp() {
+        try {
+            WifiManager wifi = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            int ip = wifi.getConnectionInfo().getIpAddress();
+            return (ip & 0xff) + "." + ((ip >> 8) & 0xff) + "." + ((ip >> 16) & 0xff) + "." + ((ip >> 24) & 0xff)
+                    + " (Wi-Fi '" + wifi.getConnectionInfo().getSSID() + "')";
+        } catch (Exception e) { return "unknown"; }
     }
 
     private static void closeQuietly(java.io.Closeable c) {
@@ -79,21 +93,21 @@ final class NetCast {
             multicast = wifi.createMulticastLock("bigscreen-cast");
             multicast.setReferenceCounted(false);
             multicast.acquire();
-        } catch (Exception e) { Log.w(TAG, "multicast lock", e); }
+        } catch (Exception e) { CastLog.add("multicast lock failed", e); }
         NsdServiceInfo info = new NsdServiceInfo();
         info.setServiceName("Big Screen " + Build.MODEL);
         info.setServiceType("_bigscreen._tcp");
         info.setPort(port);
         nsdListener = new NsdManager.RegistrationListener() {
-            @Override public void onServiceRegistered(NsdServiceInfo s) { Log.i(TAG, "advertised as " + s.getServiceName()); }
-            @Override public void onRegistrationFailed(NsdServiceInfo s, int err) { Log.w(TAG, "advertise failed " + err); }
+            @Override public void onServiceRegistered(NsdServiceInfo s) { CastLog.add("advertised on Wi-Fi as '" + s.getServiceName() + "'"); }
+            @Override public void onRegistrationFailed(NsdServiceInfo s, int err) { CastLog.add("advertising on Wi-Fi FAILED, error " + err); }
             @Override public void onServiceUnregistered(NsdServiceInfo s) {}
             @Override public void onUnregistrationFailed(NsdServiceInfo s, int err) {}
         };
         try {
             ((NsdManager) context.getSystemService(Context.NSD_SERVICE))
                     .registerService(info, NsdManager.PROTOCOL_DNS_SD, nsdListener);
-        } catch (Exception e) { Log.w(TAG, "advertise", e); }
+        } catch (Exception e) { CastLog.add("advertise failed", e); }
     }
 
     private void acceptLoop() {
@@ -103,18 +117,22 @@ final class NetCast {
             server.bind(new InetSocketAddress(PORT));
         } catch (IOException e) {
             nativeNetStatus("can't listen on port " + PORT + ": " + e.getMessage(), false);
+            CastLog.add("can't listen on port " + PORT, e);
             return;
         }
         advertise(PORT);
         nativeNetStatus("waiting for a phone (port " + PORT + ")", false);
+        CastLog.add("listening on port " + PORT + ", headset IP " + localIp());
         while (running) {
             try {
                 Socket s = server.accept();
+                CastLog.add("phone connected from " + s.getInetAddress().getHostAddress());
                 closeQuietly(client);          // a new phone replaces the old one
                 client = s;
                 new Thread(() -> serve(s), "cast-client").start();
             } catch (IOException e) {
                 if (!running) break;
+                CastLog.add("accept failed", e);
             }
         }
     }
@@ -130,6 +148,8 @@ final class NetCast {
             s.setReceiveBufferSize(1 << 20);
             DataInputStream in = new DataInputStream(new java.io.BufferedInputStream(s.getInputStream(), 1 << 16));
             nativeNetStatus("phone connected (" + who + ")", true);
+            statPackets = statFrames = statNoInput = statDecoded = statNullImage = statFrameErrors = 0;
+            long lastStat = System.currentTimeMillis();
             byte[] buf = new byte[1 << 20];
             while (running && client == s) {
                 int type = in.readUnsignedByte();
@@ -138,6 +158,15 @@ final class NetCast {
                 if (len < 0 || len > (16 << 20)) throw new IOException("bad message length " + len);
                 if (len > buf.length) buf = new byte[len];
                 in.readFully(buf, 0, len);
+                statPackets++;
+                long now = System.currentTimeMillis();
+                if (now - lastStat > 5000) {
+                    CastLog.add("last 5 s: " + statPackets + " messages, " + statFrames + " video frames in, "
+                            + statDecoded + " decoded, " + statNullImage + " unreadable, " + statNoInput
+                            + " dropped (decoder busy), " + statFrameErrors + " errors");
+                    statPackets = statFrames = statNoInput = statDecoded = statNullImage = statFrameErrors = 0;
+                    lastStat = now;
+                }
                 if (type == 1) {
                     ByteBuffer cfg = ByteBuffer.wrap(buf, 0, len);
                     int w = cfg.getInt(), h = cfg.getInt();
@@ -146,7 +175,9 @@ final class NetCast {
                     // New size (phone rotated) or first config: start a fresh decoder.
                     if (outThread != null) { stopOut[0] = true; outThread.join(500); }
                     if (decoder != null) { try { decoder.stop(); } catch (Exception ignored) {} decoder.release(); }
+                    CastLog.add("video config " + w + "x" + h + ", " + csd.length + " bytes of SPS/PPS");
                     decoder = makeDecoder(w, h, csd);
+                    CastLog.add("decoder ready: " + decoder.getName());
                     stopOut[0] = false;
                     final MediaCodec dec = decoder;
                     final boolean[] stop = stopOut;
@@ -154,7 +185,9 @@ final class NetCast {
                     outThread.start();
                     nativeNetStatus("phone " + who + ": " + w + "x" + h, true);
                 } else if (type == 2 && decoder != null) {
+                    statFrames++;
                     int idx = decoder.dequeueInputBuffer(50_000);
+                    if (idx < 0) statNoInput++;
                     if (idx >= 0) {
                         ByteBuffer ib = decoder.getInputBuffer(idx);
                         ib.clear();
@@ -169,11 +202,12 @@ final class NetCast {
                     if (sound == null) sound = new SoundPlayer();
                     sound.add(java.util.Arrays.copyOf(buf, len));
                 } else if (type == 4) {
+                    CastLog.add("phone stopped casting");
                     break;
                 }
             }
         } catch (Exception e) {
-            Log.i(TAG, "cast ended: " + e);
+            CastLog.add("cast ended", e);
         } finally {
             stopOut[0] = true;
             if (outThread != null) try { outThread.join(500); } catch (InterruptedException ignored) {}
@@ -198,6 +232,7 @@ final class NetCast {
             c.configure(f, null, null, 0);
         } catch (Exception e) {
             // Some decoders reject vendor keys: try again with a plain format.
+            CastLog.add("decoder rejected low-latency settings, retrying plain", e);
             c.release();
             f = baseFormat(w, h, csd);
             c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
@@ -210,6 +245,8 @@ final class NetCast {
     /** The encoder sends SPS and PPS together; decoders want them as csd-0 and csd-1. */
     private static MediaFormat baseFormat(int w, int h, byte[] csd) {
         MediaFormat f = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h);
+        // Ask for plain YUV output we can read (not a vendor-only tiled format).
+        f.setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
         int pps = -1;
         for (int i = 0; i + 4 < csd.length; i++) {
             boolean sc4 = csd[i] == 0 && csd[i + 1] == 0 && csd[i + 2] == 0 && csd[i + 3] == 1;
@@ -229,10 +266,20 @@ final class NetCast {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         while (!stop[0]) {
             int idx;
-            try { idx = dec.dequeueOutputBuffer(info, 20_000); } catch (Exception e) { return; }
+            try { idx = dec.dequeueOutputBuffer(info, 20_000); } catch (Exception e) { CastLog.add("decoder output failed", e); return; }
+            if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                try { CastLog.add("decoder output format: " + dec.getOutputFormat()); } catch (Exception ignored) {}
+                continue;
+            }
             if (idx < 0) continue;
             try {
                 Image img = dec.getOutputImage(idx);
+                statDecoded++;
+                if (img == null || img.getPlanes().length < 3) statNullImage++;
+                if (statDecoded == 1 && img != null) {
+                    CastLog.add("first decoded picture: format " + img.getFormat() + ", " + img.getPlanes().length
+                            + " planes, crop " + img.getCropRect().toShortString());
+                }
                 if (img != null && img.getPlanes().length >= 3) {
                     Image.Plane[] p = img.getPlanes();
                     android.graphics.Rect crop = img.getCropRect();
@@ -242,7 +289,8 @@ final class NetCast {
                 }
                 if (img != null) img.close();
             } catch (Exception e) {
-                Log.w(TAG, "frame", e);
+                statFrameErrors++;
+                if (statFrameErrors <= 3) CastLog.add("frame handling failed", e);
             }
             try { dec.releaseOutputBuffer(idx, false); } catch (Exception e) { return; }
         }
